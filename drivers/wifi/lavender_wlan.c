@@ -2938,6 +2938,7 @@ wlan_svc_announce(void)
 #define QMI_SVC_DMS       0x02u
 #define QMI_SVC_NAS       0x03u
 #define QMI_SVC_UIM       0x0bu
+#define QMI_SVC_WDA       0x1au
 #define QMI_SVC_IPA       0x31u
 
 #define PORT_CELL_DMS     0x4010u
@@ -2945,6 +2946,37 @@ wlan_svc_announce(void)
 #define PORT_CELL_NAS     0x4012u
 #define PORT_CELL_WDS     0x4013u
 #define PORT_CELL_IPA     0x4014u
+#define PORT_CELL_WDA     0x4015u
+
+/* 0757: Lavender IPAv2.6L + BAM-NDP (s1_bypass=1) hardware map */
+#define IPA_CORE_PA       0x147c0000u /* 0x14780000 + IPA_REG_BASE_OFST_v2_6L */
+#define IPA_CORE_SIZE     0x00010000u
+#define IPA_BAM_PA        0x14784000u
+#define IPA_BAM_SIZE      0x00027000u
+#define IPA_SMEM_SZ_REG   0x00000050u
+
+#define IPA_PIPE_AP_TX    4u          /* IPA_CLIENT_APPS_LAN_WAN_PROD */
+#define IPA_PIPE_AP_RX    5u          /* IPA_CLIENT_APPS_WAN_CONS */
+
+#define BAM_P_CTRL(p)     (0x13000u + 0x1000u * (p))
+#define BAM_P_RST(p)      (0x13004u + 0x1000u * (p))
+#define BAM_P_IRQ_CLR(p)  (0x13014u + 0x1000u * (p))
+#define BAM_P_IRQ_EN(p)   (0x13018u + 0x1000u * (p))
+#define BAM_P_SW_OFSTS(p) (0x13800u + 0x1000u * (p))
+#define BAM_P_EVNT_REG(p) (0x13818u + 0x1000u * (p))
+#define BAM_P_DESC_ADDR(p)(0x1381cu + 0x1000u * (p))
+#define BAM_P_FIFO_SZ(p)  (0x13820u + 0x1000u * (p))
+#define BAM_P_TRSHLD(p)   (0x13828u + 0x1000u * (p))
+
+#define BAM_DESC_COUNT    64u
+#define BAM_BUF_SIZE      2048u
+#define BAM_DESC_EOT      0x4000u
+
+struct cell_bam_desc {
+	uint32_t addr;
+	uint16_t size;
+	uint16_t flags;
+} __attribute__((packed));
 
 static struct {
 	uint32_t dms_node, dms_port;
@@ -2952,10 +2984,27 @@ static struct {
 	uint32_t nas_node, nas_port;
 	uint32_t wds_node, wds_port;
 	uint32_t ipa_node, ipa_port;
+	uint32_t wda_node, wda_port;
 	uint16_t txn;
 	boolean_t cdev_ready;
 	boolean_t pdp_attached;
 	boolean_t ipa_ready;
+	boolean_t ipa_hw_up;
+	boolean_t wda_rawip;
+	vm_offset_t ipa_va;
+	vm_offset_t bam_va;
+	uint16_t smem_sz;
+	uint16_t smem_restr;
+	struct cell_bam_desc *tx_ring;
+	struct cell_bam_desc *rx_ring;
+	uint8_t *tx_bufs;
+	uint8_t *rx_bufs;
+	uint64_t tx_ring_pa, rx_ring_pa;
+	uint64_t tx_bufs_pa, rx_bufs_pa;
+	uint32_t tx_idx;
+	uint32_t rx_cons;
+	uint32_t rx_prod;
+	uint64_t tx_pkts, rx_pkts, tx_drops;
 	ifnet_t pdp_ifp;
 	char mfr[32];
 	char model[32];
@@ -2982,7 +3031,7 @@ static void
 cell_qmi_send_tlv(uint32_t src_port, uint32_t node, uint32_t port,
     uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
-	uint8_t pkt[128];
+	uint8_t pkt[256];
 	uint16_t txn = ++cell_st.txn;
 
 	if (port == 0 || (uint32_t)tlv_len + 7u > sizeof(pkt)) {
@@ -3170,12 +3219,247 @@ cell_qmi_rx(uint32_t dst_port, const uint8_t *d, uint32_t len)
 	} else if (dst_port == PORT_CELL_IPA) {
 		cell_st.ipa_ready = TRUE;
 		printf("SWEET CELL: IPA QMI rsp msg=0x%04x len=%u\n", msg_id, len);
+	} else if (dst_port == PORT_CELL_WDA) {
+		cell_st.wda_rawip = TRUE;
+		printf("SWEET CELL: WDA raw-IP rsp msg=0x%04x len=%u\n", msg_id, len);
+	}
+}
+
+static inline uint32_t
+cell_mmio_r32(vm_offset_t base, uint32_t off)
+{
+	uint32_t v = *(volatile uint32_t *)(base + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+static inline void
+cell_mmio_w32(vm_offset_t base, uint32_t off, uint32_t val)
+{
+	__asm__ volatile("dsb st" ::: "memory");
+	*(volatile uint32_t *)(base + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void
+cell_bam_pipe_init(uint32_t pipe, uint64_t ring_pa, boolean_t is_tx)
+{
+	uint32_t ctrl = (1u << 1) | (1u << 5); /* P_EN | P_SYS_MODE */
+
+	if (is_tx) {
+		ctrl |= (1u << 3); /* P_DIRECTION = producer (AP -> IPA) */
+	}
+	cell_mmio_w32(cell_st.bam_va, BAM_P_RST(pipe), 1u);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_RST(pipe), 0u);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_IRQ_EN(pipe), 0u);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_IRQ_CLR(pipe), 0xffffffffu);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_TRSHLD(pipe), 8u);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_DESC_ADDR(pipe), (uint32_t)ring_pa);
+	cell_mmio_w32(cell_st.bam_va, BAM_P_FIFO_SZ(pipe),
+	    BAM_DESC_COUNT * (uint32_t)sizeof(struct cell_bam_desc));
+	cell_mmio_w32(cell_st.bam_va, BAM_P_CTRL(pipe), ctrl);
+}
+
+static void
+cell_ipa_hw_init_once(void)
+{
+	uint32_t smem_reg;
+	uint32_t i;
+
+	if (cell_st.ipa_hw_up) {
+		return;
+	}
+	cell_st.ipa_va = ml_io_map(IPA_CORE_PA, IPA_CORE_SIZE);
+	cell_st.bam_va = ml_io_map(IPA_BAM_PA, IPA_BAM_SIZE);
+	if (cell_st.ipa_va == 0 || cell_st.bam_va == 0) {
+		printf("SWEET CELL: IPA/BAM ml_io_map failed (ipa=%lx bam=%lx)\n",
+		    (unsigned long)cell_st.ipa_va, (unsigned long)cell_st.bam_va);
+		return;
+	}
+	smem_reg = cell_mmio_r32(cell_st.ipa_va, IPA_SMEM_SZ_REG);
+	cell_st.smem_sz = (uint16_t)(smem_reg & 0xffffu);
+	cell_st.smem_restr = (uint16_t)((smem_reg >> 16) & 0xffffu);
+	if (cell_st.smem_restr == 0) {
+		cell_st.smem_restr = 0x200u;
+	}
+
+	cell_st.tx_ring = (struct cell_bam_desc *)lavender_alloc_wcomb_pool(4096u, &cell_st.tx_ring_pa);
+	cell_st.rx_ring = (struct cell_bam_desc *)lavender_alloc_wcomb_pool(4096u, &cell_st.rx_ring_pa);
+	cell_st.tx_bufs = (uint8_t *)lavender_alloc_wcomb_pool(BAM_DESC_COUNT * BAM_BUF_SIZE, &cell_st.tx_bufs_pa);
+	cell_st.rx_bufs = (uint8_t *)lavender_alloc_wcomb_pool(BAM_DESC_COUNT * BAM_BUF_SIZE, &cell_st.rx_bufs_pa);
+	if (cell_st.tx_ring == NULL || cell_st.rx_ring == NULL ||
+	    cell_st.tx_bufs == NULL || cell_st.rx_bufs == NULL) {
+		printf("SWEET CELL: IPA BAM pool alloc failed\n");
+		return;
+	}
+	bzero(cell_st.tx_ring, 4096u);
+	bzero(cell_st.rx_ring, 4096u);
+
+	cell_bam_pipe_init(IPA_PIPE_AP_TX, cell_st.tx_ring_pa, TRUE);
+	cell_bam_pipe_init(IPA_PIPE_AP_RX, cell_st.rx_ring_pa, FALSE);
+
+	/* Prime RX Pipe 5 with 63 buffers */
+	for (i = 0; i < BAM_DESC_COUNT - 1u; i++) {
+		cell_st.rx_ring[i].addr = (uint32_t)(cell_st.rx_bufs_pa + (uint64_t)i * BAM_BUF_SIZE);
+		cell_st.rx_ring[i].size = BAM_BUF_SIZE;
+		cell_st.rx_ring[i].flags = 0;
+	}
+	cell_st.tx_idx = 0;
+	cell_st.rx_cons = 0;
+	cell_st.rx_prod = BAM_DESC_COUNT - 1u;
+	__asm__ volatile("dsb sy" ::: "memory");
+	cell_mmio_w32(cell_st.bam_va, BAM_P_EVNT_REG(IPA_PIPE_AP_RX),
+	    cell_st.rx_prod * (uint32_t)sizeof(struct cell_bam_desc));
+
+	cell_st.ipa_hw_up = TRUE;
+	printf("SWEET CELL: *** IPAv2.6L + BAM-NDP UP (smem=0x%x restr=0x%x tx_p4=%llx rx_p5=%llx) ***\n",
+	    cell_st.smem_sz, cell_st.smem_restr,
+	    (unsigned long long)cell_st.tx_ring_pa, (unsigned long long)cell_st.rx_ring_pa);
+}
+
+static void
+cell_ipa_send_init_modem(void)
+{
+	uint8_t tlv[128];
+	uint32_t off = 0;
+	uint32_t r = cell_st.smem_restr;
+	uint32_t v32, v32b;
+
+	if (cell_st.ipa_port == 0 || !cell_st.ipa_hw_up) {
+		return;
+	}
+	/* TLV 0x10: platform_type = 2 (MSM_ARCH) */
+	tlv[off++] = 0x10u; tlv[off++] = 4u; tlv[off++] = 0u;
+	v32 = 2u; memcpy(tlv + off, &v32, 4); off += 4;
+	/* TLV 0x11: hdr_tbl_info (MODEM_HDR_OFST=0x3c8, SIZE=320) */
+	tlv[off++] = 0x11u; tlv[off++] = 8u; tlv[off++] = 0u;
+	v32 = 0x3c8u + r; v32b = 0x3c8u + r + 319u;
+	memcpy(tlv + off, &v32, 4); off += 4; memcpy(tlv + off, &v32b, 4); off += 4;
+	/* TLV 0x12: v4_route_tbl_info (V4_RT_OFST=0x348, num_indices=6) */
+	tlv[off++] = 0x12u; tlv[off++] = 8u; tlv[off++] = 0u;
+	v32 = 0x348u + r; v32b = 6u;
+	memcpy(tlv + off, &v32, 4); off += 4; memcpy(tlv + off, &v32b, 4); off += 4;
+	/* TLV 0x13: v6_route_tbl_info (V6_RT_OFST=0x388, num_indices=6) */
+	tlv[off++] = 0x13u; tlv[off++] = 8u; tlv[off++] = 0u;
+	v32 = 0x388u + r; v32b = 6u;
+	memcpy(tlv + off, &v32, 4); off += 4; memcpy(tlv + off, &v32b, 4); off += 4;
+	/* TLV 0x14: v4_filter_tbl_start_addr (0x288) */
+	tlv[off++] = 0x14u; tlv[off++] = 4u; tlv[off++] = 0u;
+	v32 = 0x288u + r; memcpy(tlv + off, &v32, 4); off += 4;
+	/* TLV 0x15: v6_filter_tbl_start_addr (0x2e8) */
+	tlv[off++] = 0x15u; tlv[off++] = 4u; tlv[off++] = 0u;
+	v32 = 0x2e8u + r; memcpy(tlv + off, &v32, 4); off += 4;
+	/* TLV 0x16: modem_mem_info (MODEM_OFST=0x714, SIZE=6376) */
+	tlv[off++] = 0x16u; tlv[off++] = 8u; tlv[off++] = 0u;
+	v32 = 0x714u + r; v32b = 6376u;
+	memcpy(tlv + off, &v32, 4); off += 4; memcpy(tlv + off, &v32b, 4); off += 4;
+	/* TLV 0x17: ctrl_comm_dest_end_pt = 5 (IPA_CLIENT_APPS_WAN_CONS) */
+	tlv[off++] = 0x17u; tlv[off++] = 4u; tlv[off++] = 0u;
+	v32 = IPA_PIPE_AP_RX; memcpy(tlv + off, &v32, 4); off += 4;
+	/* TLV 0x1A: zip_tbl_info (COMP_DECOMP_OFST=0x510, SIZE=512) */
+	tlv[off++] = 0x1au; tlv[off++] = 8u; tlv[off++] = 0u;
+	v32 = 0x510u + r; v32b = 0x510u + r + 511u;
+	memcpy(tlv + off, &v32, 4); off += 4; memcpy(tlv + off, &v32b, 4); off += 4;
+
+	printf("SWEET CELL: sending IPA_INIT_MODEM_DRIVER_REQ (0x0021, %uB, restr=0x%x)\n",
+	    off, r);
+	cell_qmi_send_tlv(PORT_CELL_IPA, cell_st.ipa_node, cell_st.ipa_port,
+	    0x0021u, tlv, (uint16_t)off);
+}
+
+static void
+cell_wda_set_raw_ip(void)
+{
+	uint8_t tlv[21];
+	uint32_t raw_ip = 2u; /* WDA_LINK_LAYER_IP (raw IP) */
+	uint32_t no_agg = 0u;
+
+	if (cell_st.wda_port == 0) {
+		return;
+	}
+	/* TLV 0x11: link_layer_protocol = 2 (raw IP) */
+	tlv[0] = 0x11u; tlv[1] = 4u; tlv[2] = 0u; memcpy(tlv + 3, &raw_ip, 4);
+	/* TLV 0x12: ul_data_aggregation_protocol = 0 */
+	tlv[7] = 0x12u; tlv[8] = 4u; tlv[9] = 0u; memcpy(tlv + 10, &no_agg, 4);
+	/* TLV 0x13: dl_data_aggregation_protocol = 0 */
+	tlv[14] = 0x13u; tlv[15] = 4u; tlv[16] = 0u; memcpy(tlv + 17, &no_agg, 4);
+	cell_qmi_send_tlv(PORT_CELL_WDA, cell_st.wda_node, cell_st.wda_port,
+	    0x0020u, tlv, sizeof(tlv));
+}
+
+static void
+cell_bam_rx_poll(void)
+{
+	uint32_t hw_off, hw_idx, budget = 16u;
+
+	if (!cell_st.ipa_hw_up || cell_st.pdp_ifp == NULL) {
+		return;
+	}
+	hw_off = cell_mmio_r32(cell_st.bam_va, BAM_P_SW_OFSTS(IPA_PIPE_AP_RX)) & 0xffffu;
+	hw_idx = (hw_off / (uint32_t)sizeof(struct cell_bam_desc)) & (BAM_DESC_COUNT - 1u);
+
+	while (cell_st.rx_cons != hw_idx && budget-- > 0) {
+		uint32_t idx = cell_st.rx_cons;
+		uint16_t sz = cell_st.rx_ring[idx].size;
+		uint8_t *buf = cell_st.rx_bufs + (size_t)idx * BAM_BUF_SIZE;
+
+		__asm__ volatile("dsb ld" ::: "memory");
+		if (sz >= 20u && sz <= 1500u && ((buf[0] >> 4) == 4u || (buf[0] >> 4) == 6u)) {
+			mbuf_t m = NULL;
+			if (mbuf_allocpacket(MBUF_DONTWAIT, sz, NULL, &m) == 0 && m != NULL) {
+				if (mbuf_copyback(m, 0, sz, buf, MBUF_DONTWAIT) == 0) {
+					mbuf_pkthdr_setlen(m, sz);
+					mbuf_pkthdr_setrcvif(m, cell_st.pdp_ifp);
+					if (ifnet_input(cell_st.pdp_ifp, m, NULL) == 0) {
+						cell_st.rx_pkts++;
+					}
+				} else {
+					mbuf_freem(m);
+				}
+			}
+		}
+		/* Recycle descriptor back to RX Pipe 5 */
+		cell_st.rx_ring[idx].addr = (uint32_t)(cell_st.rx_bufs_pa + (uint64_t)idx * BAM_BUF_SIZE);
+		cell_st.rx_ring[idx].size = BAM_BUF_SIZE;
+		cell_st.rx_ring[idx].flags = 0;
+		cell_st.rx_cons = (idx + 1u) & (BAM_DESC_COUNT - 1u);
+		cell_st.rx_prod = idx;
+		cell_mmio_w32(cell_st.bam_va, BAM_P_EVNT_REG(IPA_PIPE_AP_RX),
+		    cell_st.rx_prod * (uint32_t)sizeof(struct cell_bam_desc));
 	}
 }
 
 static errno_t
 cell_pdp_output(ifnet_t ifp __unused, mbuf_t m)
 {
+	size_t len;
+	uint32_t idx;
+	uint8_t *dst;
+
+	if (!cell_st.ipa_hw_up || cell_st.wds_handle == 0) {
+		cell_st.tx_drops++;
+		mbuf_freem(m);
+		return 0;
+	}
+	len = mbuf_pkthdr_len(m);
+	if (len < 20u || len > BAM_BUF_SIZE) {
+		cell_st.tx_drops++;
+		mbuf_freem(m);
+		return 0;
+	}
+	idx = cell_st.tx_idx;
+	dst = cell_st.tx_bufs + (size_t)idx * BAM_BUF_SIZE;
+	if (mbuf_copydata(m, 0, len, dst) == 0) {
+		cell_st.tx_ring[idx].addr = (uint32_t)(cell_st.tx_bufs_pa + (uint64_t)idx * BAM_BUF_SIZE);
+		cell_st.tx_ring[idx].size = (uint16_t)len;
+		cell_st.tx_ring[idx].flags = BAM_DESC_EOT;
+		cell_st.tx_idx = (idx + 1u) & (BAM_DESC_COUNT - 1u);
+		cell_mmio_w32(cell_st.bam_va, BAM_P_EVNT_REG(IPA_PIPE_AP_TX),
+		    cell_st.tx_idx * (uint32_t)sizeof(struct cell_bam_desc));
+		cell_st.tx_pkts++;
+	} else {
+		cell_st.tx_drops++;
+	}
 	mbuf_freem(m);
 	return 0;
 }
@@ -3255,12 +3539,14 @@ cell_cdev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 		return uiomove(cell_st.at_reply, (int)take, uio);
 	}
 	n = snprintf(buf, sizeof(buf),
-	    "DMS=%u:%x UIM=%u:%x NAS=%u:%x WDS=%u:%x SIM=%u REG=%u PLMN=%u-%u CARRIER=%s RSSI=%d IMEI=%s\n",
+	    "DMS=%u:%x UIM=%u:%x NAS=%u:%x WDS=%u:%x SIM=%u REG=%u PLMN=%u-%u CARRIER=%s RSSI=%d IMEI=%s IPA=%u TX=%llu RX=%llu\n",
 	    cell_st.dms_node, cell_st.dms_port, cell_st.uim_node, cell_st.uim_port,
 	    cell_st.nas_node, cell_st.nas_port, cell_st.wds_node, cell_st.wds_port,
 	    cell_st.sim_state, cell_st.reg_state, cell_st.mcc, cell_st.mnc,
 	    cell_st.carrier[0] ? cell_st.carrier : "NONE", (int)cell_st.rssi_dbm,
-	    cell_st.imei[0] ? cell_st.imei : "UNKNOWN");
+	    cell_st.imei[0] ? cell_st.imei : "UNKNOWN",
+	    cell_st.ipa_hw_up ? 1u : 0u,
+	    (unsigned long long)cell_st.tx_pkts, (unsigned long long)cell_st.rx_pkts);
 	if (n < 0) {
 		return 0;
 	}
@@ -3368,6 +3654,229 @@ static struct cdevsw cell_cdevsw = {
 	.d_type     = D_TTY,
 };
 
+
+/* --- 0758: Lavender WCN3990 Bluetooth (BLSP2 UART1 @ 0x0c1af000, HCI H4) ---
+ * Verified against Atom-X-Devs/android_kernel_xiaomi_sdm660:
+ *   - blsp2_uart1_hs: reg 0x0c1af000 (UARTDM v1.4)
+ *   - GCC_BLSP2_AHB_CLK: 0x52004 bit 15
+ *   - blsp2_uart1_apps_clk_src: 0x2700c (16-bit MND, XO 19.2MHz -> 1.8432MHz)
+ *   - GCC_BLSP2_UART1_APPS_CLK: 0x27004 bit 0
+ *   - TLMM CENTER (0x03500000): GPIO 16(TX), 17(RX), 18(CTS), 19(RFR) func=1 (blsp_uart5)
+ */
+#define BT_UART_PA        0x0c1af000u
+#define BT_UART_SIZE      0x00001000u
+#define TLMM_CENTER_PA    0x03500000u
+#define TLMM_BT_OFF       0x00010000u /* GPIO 16..19 */
+#define TLMM_BT_SIZE      0x00004000u
+
+#define UARTDM_MR1        0x0000u
+#define UARTDM_MR2        0x0004u
+#define UARTDM_SR         0x00a4u
+#define UARTDM_CSR        0x00a0u
+#define UARTDM_CR         0x00a8u
+#define UARTDM_IMR        0x00b0u
+#define UARTDM_DMEN       0x003cu
+#define UARTDM_NCF_TX     0x0040u
+#define UARTDM_RXFS       0x0050u
+#define UARTDM_TF         0x0100u
+#define UARTDM_RF         0x0140u
+
+static struct {
+	boolean_t init_done;
+	boolean_t hci_alive;
+	vm_offset_t uart_va;
+	uint8_t rx_ring[2048];
+	uint32_t rx_head, rx_tail;
+} bt_st;
+
+static void
+bt_uart_drain_rx(void)
+{
+	uint32_t guard = 64u;
+
+	if (bt_st.uart_va == 0) {
+		return;
+	}
+	while (guard-- > 0 && (cell_mmio_r32(bt_st.uart_va, UARTDM_SR) & 0x01u) != 0) {
+		uint32_t word = cell_mmio_r32(bt_st.uart_va, UARTDM_RF);
+		uint32_t rxfs = cell_mmio_r32(bt_st.uart_va, UARTDM_RXFS);
+		uint32_t avail = (rxfs & 0x7fu) * 4u;
+		uint32_t n = (avail == 0 || avail > 4u) ? 4u : avail;
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t next = (bt_st.rx_head + 1u) & (sizeof(bt_st.rx_ring) - 1u);
+			if (next != bt_st.rx_tail) {
+				bt_st.rx_ring[bt_st.rx_head] = (uint8_t)((word >> (i * 8u)) & 0xffu);
+				bt_st.rx_head = next;
+			}
+		}
+	}
+}
+
+static void
+bt_uart_tx(const uint8_t *data, uint32_t len)
+{
+	uint32_t off = 0;
+
+	if (bt_st.uart_va == 0 || len == 0) {
+		return;
+	}
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x300u); /* RESET_TX_READY */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_NCF_TX, len);
+	while (off < len) {
+		uint32_t word = 0;
+		uint32_t chunk = (len - off >= 4u) ? 4u : (len - off);
+		uint32_t spin = 2000u;
+		while (spin-- > 0 && (cell_mmio_r32(bt_st.uart_va, UARTDM_SR) & 0x04u) == 0) {
+			delay(5);
+		}
+		for (uint32_t i = 0; i < chunk; i++) {
+			word |= ((uint32_t)data[off + i]) << (i * 8u);
+		}
+		cell_mmio_w32(bt_st.uart_va, UARTDM_TF, word);
+		off += chunk;
+	}
+}
+
+static int
+bt_cdev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
+{
+	return 0;
+}
+
+static int
+bt_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
+{
+	return 0;
+}
+
+static int
+bt_cdev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
+{
+	uint8_t tmp[256];
+	uint32_t n = 0;
+
+	bt_uart_drain_rx();
+	while (n < sizeof(tmp) && (user_ssize_t)n < uio_resid(uio) && bt_st.rx_tail != bt_st.rx_head) {
+		tmp[n++] = bt_st.rx_ring[bt_st.rx_tail];
+		bt_st.rx_tail = (bt_st.rx_tail + 1u) & (sizeof(bt_st.rx_ring) - 1u);
+	}
+	if (n == 0) {
+		return 0;
+	}
+	return uiomove((char *)tmp, (int)n, uio);
+}
+
+static int
+bt_cdev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
+{
+	uint8_t tmp[260];
+	int n = (int)uio_resid(uio);
+	int err;
+
+	if (n <= 0) {
+		return 0;
+	}
+	if (n > (int)sizeof(tmp)) {
+		n = (int)sizeof(tmp);
+	}
+	err = uiomove((char *)tmp, n, uio);
+	if (err != 0) {
+		return err;
+	}
+	bt_uart_tx(tmp, (uint32_t)n);
+	return 0;
+}
+
+static struct cdevsw bt_cdevsw = {
+	.d_open       = bt_cdev_open,
+	.d_close      = bt_cdev_close,
+	.d_read       = bt_cdev_read,
+	.d_write      = bt_cdev_write,
+	.d_ioctl      = eno_ioctl,
+	.d_stop       = eno_stop,
+	.d_reset      = eno_reset,
+	.d_ttys       = NULL,
+	.d_select     = eno_select,
+	.d_mmap       = eno_mmap,
+	.d_strategy   = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type       = D_TTY,
+};
+
+static void
+bt_wcn3990_init_once(void)
+{
+	vm_offset_t gcc_va, tlmm_va;
+	static const uint8_t hci_reset[4] = { 0x01u, 0x03u, 0x0cu, 0x00u };
+	int maj;
+
+	if (bt_st.init_done) {
+		return;
+	}
+	bt_st.init_done = TRUE;
+
+	gcc_va = ml_io_map(GCC_PA, GCC_SIZE);
+	tlmm_va = ml_io_map(TLMM_CENTER_PA + TLMM_BT_OFF, TLMM_BT_SIZE);
+	bt_st.uart_va = ml_io_map(BT_UART_PA, BT_UART_SIZE);
+	if (gcc_va == 0 || tlmm_va == 0 || bt_st.uart_va == 0) {
+		printf("SWEET BT: MMIO map failed\n");
+		return;
+	}
+
+	/* 1. Enable GCC_BLSP2_AHB_CLK (0x52004 bit 15) + BLSP2_UART1_APPS_CLK (1.8432MHz MND) */
+	cell_mmio_w32(gcc_va, 0x52004u, cell_mmio_r32(gcc_va, 0x52004u) | (1u << 15));
+	cell_mmio_w32(gcc_va, 0x27010u, (2u << 12)); /* CFG_RCGR: XO(0), dual-edge MND */
+	cell_mmio_w32(gcc_va, 0x27014u, 0x0018u);    /* M = 24 */
+	cell_mmio_w32(gcc_va, 0x27018u, 0xff1du);    /* NOT(N - M) = ~(250 - 24) */
+	cell_mmio_w32(gcc_va, 0x2701cu, 0xff05u);    /* NOT(D) = ~250 */
+	cell_mmio_w32(gcc_va, 0x2700cu, 0x0001u);    /* CMD_RCGR UPDATE */
+	delay(20);
+	cell_mmio_w32(gcc_va, 0x27004u, cell_mmio_r32(gcc_va, 0x27004u) | 1u);
+	delay(20);
+
+	/* 2. Mux TLMM CENTER GPIO 16(TX), 17(RX), 18(CTS), 19(RFR) -> func 1 (blsp_uart5) */
+	cell_mmio_w32(tlmm_va, 0x0000u, (1u << 2));         /* GPIO 16 TX: func1, no-pull */
+	cell_mmio_w32(tlmm_va, 0x1000u, (1u << 2) | 3u);    /* GPIO 17 RX: func1, pull-up */
+	cell_mmio_w32(tlmm_va, 0x2000u, (1u << 2) | 3u);    /* GPIO 18 CTS: func1, pull-up */
+	cell_mmio_w32(tlmm_va, 0x3000u, (1u << 2));         /* GPIO 19 RFR: func1, no-pull */
+
+	/* 3. Init UARTDM v1.4 at 115200 8N1 with HW flow control */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x10u); /* RESET_RX */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x20u); /* RESET_TX */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x30u); /* RESET_ERR */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x40u); /* RESET_BRK */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_DMEN, 0u);
+	cell_mmio_w32(bt_st.uart_va, UARTDM_IMR, 0u);
+	cell_mmio_w32(bt_st.uart_va, UARTDM_MR1, 0xc0u); /* RX_RDY_CTL | CTS_CTL */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_MR2, 0x34u); /* 8N1 */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CSR, 0xffu); /* 115200 baud */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x05u);  /* TX_EN | RX_EN */
+	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x800u); /* SET_RFR (ready) */
+
+	/* 4. Probe WCN3990 BT core with HCI_Reset (01 03 0C 00) */
+	bt_uart_tx(hci_reset, sizeof(hci_reset));
+	for (uint32_t t = 0; t < 50u; t++) {
+		delay(1000);
+		bt_uart_drain_rx();
+		if (bt_st.rx_head != bt_st.rx_tail) {
+			bt_st.hci_alive = TRUE;
+			break;
+		}
+	}
+
+	/* 5. Expose /dev/uart.bluetooth & /dev/bt.h4 for iOS bluetoothd */
+	maj = cdevsw_add(-1, &bt_cdevsw);
+	if (maj >= 0) {
+		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+		    0666, "uart.bluetooth");
+		(void)devfs_make_node(makedev(maj, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+		    0666, "bt.h4");
+	}
+	printf("SWEET BT: *** WCN3990 BLSP2_UART1 (0x0c1af000) UP, /dev/uart.bluetooth + /dev/bt.h4 (maj=%d, hci_rx=%u) ***\n",
+	    maj, (unsigned)((bt_st.rx_head - bt_st.rx_tail) & (sizeof(bt_st.rx_ring) - 1u)));
+}
+
 static void
 cell_cdev_init_once(void)
 {
@@ -3386,6 +3895,7 @@ cell_cdev_init_once(void)
 		cell_st.cdev_ready = TRUE;
 		printf("SWEET CELL: /dev/lavender-cell + /dev/dlci.spi-baseband.{0,extra_0} ready (major %d)\n", maj);
 	}
+	bt_wcn3990_init_once();
 }
 
 static void
@@ -3415,17 +3925,18 @@ cell_on_new_server(uint32_t svc, uint32_t node, uint32_t port)
 		cell_st.wds_port = port;
 		printf("SWEET CELL: *** WDS 0x01 up at %u:%x (LTE data ready) ***\n", node, port);
 		cell_pdp_attach_once();
+	} else if (svc == QMI_SVC_WDA && cell_st.wda_port == 0) {
+		cell_st.wda_node = node;
+		cell_st.wda_port = port;
+		printf("SWEET CELL: *** WDA 0x1a up at %u:%x — setting raw-IP data format ***\n", node, port);
+		cell_wda_set_raw_ip();
 	} else if (svc == QMI_SVC_IPA && cell_st.ipa_port == 0) {
 		cell_st.ipa_node = node;
 		cell_st.ipa_port = port;
-		printf("SWEET CELL: *** IPA 0x31 up at %u:%x — sending IPA_IND_REG (skipping empty INIT_MODEM) ***\n", node, port);
-		/*
-		 * 0753: Only send IPA_IND_REG (0x0020). Sending an empty INIT_MODEM
-		 * (0x0021) without platform_type=MSM_ARCH(2) and IPA SRAM tables
-		 * triggers MPSS SSR "IPA Assert: Invalid Platform Type 0", killing
-		 * WLFW (Wi-Fi) and all cellular QMI services before bring-up.
-		 */
+		printf("SWEET CELL: *** IPA 0x31 up at %u:%x — bringing up IPAv2.6L BAM-NDP + INIT_MODEM ***\n", node, port);
+		cell_ipa_hw_init_once();
 		cell_qmi_send_empty(PORT_CELL_IPA, node, port, 0x0020u);
+		cell_ipa_send_init_modem();
 	}
 }
 
@@ -3443,7 +3954,7 @@ wlan_svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port,
 		wlfw_rx(src_node, src_port, d, len);
 		return TRUE;
 	}
-	if (dst_port >= PORT_CELL_DMS && dst_port <= PORT_CELL_IPA) {
+	if (dst_port >= PORT_CELL_DMS && dst_port <= PORT_CELL_WDA) {
 		cell_qmi_rx(dst_port, d, len);
 		return TRUE;
 	}
@@ -3810,6 +4321,8 @@ wlan_glink_rx_fifo(struct smem_part_hdr *part, uint32_t *sz)
 static void
 cell_poll(unsigned ms)
 {
+	cell_bam_rx_poll();
+	bt_uart_drain_rx();
 	if (ms - cell_st.last_poll_ms < 5000u) {
 		return;
 	}

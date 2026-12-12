@@ -1,0 +1,260 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0758] lavender: bring up WCN3990 Bluetooth BLSP2 UART1 (0x0c1af000) HCI H4 transport + /dev/uart.bluetooth
+
+1. drivers/wifi/lavender_wlan.c:
+   - Enable GCC_BLSP2_AHB_CLK (0x52004 bit 15), configure blsp2_uart1_apps_clk_src
+     (0x2700c) for 1.8432 MHz (115200 baud), and enable GCC_BLSP2_UART1_APPS_CLK.
+   - Mux TLMM CENTER (0x03500000) GPIO 16/17/18/19 to func 1 (blsp_uart5).
+   - Initialize Qualcomm UARTDM v1.4 at 0x0c1af000 (115200 8N1, HW CTS/RFR).
+   - Probe WCN3990 BT with HCI_Reset (01 03 0C 00) and expose /dev/uart.bluetooth
+     + /dev/bt.h4 for iOS bluetoothd, draining RX FIFO on every poll tick.
+
+---
+--- a/drivers/wifi/lavender_wlan.c
++++ b/drivers/wifi/lavender_wlan.c
+@@ -3654,6 +3654,229 @@
+ 	.d_type     = D_TTY,
+ };
+ 
++
++/* --- 0758: Lavender WCN3990 Bluetooth (BLSP2 UART1 @ 0x0c1af000, HCI H4) ---
++ * Verified against Atom-X-Devs/android_kernel_xiaomi_sdm660:
++ *   - blsp2_uart1_hs: reg 0x0c1af000 (UARTDM v1.4)
++ *   - GCC_BLSP2_AHB_CLK: 0x52004 bit 15
++ *   - blsp2_uart1_apps_clk_src: 0x2700c (16-bit MND, XO 19.2MHz -> 1.8432MHz)
++ *   - GCC_BLSP2_UART1_APPS_CLK: 0x27004 bit 0
++ *   - TLMM CENTER (0x03500000): GPIO 16(TX), 17(RX), 18(CTS), 19(RFR) func=1 (blsp_uart5)
++ */
++#define BT_UART_PA        0x0c1af000u
++#define BT_UART_SIZE      0x00001000u
++#define TLMM_CENTER_PA    0x03500000u
++#define TLMM_BT_OFF       0x00010000u /* GPIO 16..19 */
++#define TLMM_BT_SIZE      0x00004000u
++
++#define UARTDM_MR1        0x0000u
++#define UARTDM_MR2        0x0004u
++#define UARTDM_SR         0x00a4u
++#define UARTDM_CSR        0x00a0u
++#define UARTDM_CR         0x00a8u
++#define UARTDM_IMR        0x00b0u
++#define UARTDM_DMEN       0x003cu
++#define UARTDM_NCF_TX     0x0040u
++#define UARTDM_RXFS       0x0050u
++#define UARTDM_TF         0x0100u
++#define UARTDM_RF         0x0140u
++
++static struct {
++	boolean_t init_done;
++	boolean_t hci_alive;
++	vm_offset_t uart_va;
++	uint8_t rx_ring[2048];
++	uint32_t rx_head, rx_tail;
++} bt_st;
++
++static void
++bt_uart_drain_rx(void)
++{
++	uint32_t guard = 64u;
++
++	if (bt_st.uart_va == 0) {
++		return;
++	}
++	while (guard-- > 0 && (cell_mmio_r32(bt_st.uart_va, UARTDM_SR) & 0x01u) != 0) {
++		uint32_t word = cell_mmio_r32(bt_st.uart_va, UARTDM_RF);
++		uint32_t rxfs = cell_mmio_r32(bt_st.uart_va, UARTDM_RXFS);
++		uint32_t avail = (rxfs & 0x7fu) * 4u;
++		uint32_t n = (avail == 0 || avail > 4u) ? 4u : avail;
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t next = (bt_st.rx_head + 1u) & (sizeof(bt_st.rx_ring) - 1u);
++			if (next != bt_st.rx_tail) {
++				bt_st.rx_ring[bt_st.rx_head] = (uint8_t)((word >> (i * 8u)) & 0xffu);
++				bt_st.rx_head = next;
++			}
++		}
++	}
++}
++
++static void
++bt_uart_tx(const uint8_t *data, uint32_t len)
++{
++	uint32_t off = 0;
++
++	if (bt_st.uart_va == 0 || len == 0) {
++		return;
++	}
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x300u); /* RESET_TX_READY */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_NCF_TX, len);
++	while (off < len) {
++		uint32_t word = 0;
++		uint32_t chunk = (len - off >= 4u) ? 4u : (len - off);
++		uint32_t spin = 2000u;
++		while (spin-- > 0 && (cell_mmio_r32(bt_st.uart_va, UARTDM_SR) & 0x04u) == 0) {
++			delay(5);
++		}
++		for (uint32_t i = 0; i < chunk; i++) {
++			word |= ((uint32_t)data[off + i]) << (i * 8u);
++		}
++		cell_mmio_w32(bt_st.uart_va, UARTDM_TF, word);
++		off += chunk;
++	}
++}
++
++static int
++bt_cdev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++bt_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++bt_cdev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	uint8_t tmp[256];
++	uint32_t n = 0;
++
++	bt_uart_drain_rx();
++	while (n < sizeof(tmp) && (user_ssize_t)n < uio_resid(uio) && bt_st.rx_tail != bt_st.rx_head) {
++		tmp[n++] = bt_st.rx_ring[bt_st.rx_tail];
++		bt_st.rx_tail = (bt_st.rx_tail + 1u) & (sizeof(bt_st.rx_ring) - 1u);
++	}
++	if (n == 0) {
++		return 0;
++	}
++	return uiomove((char *)tmp, (int)n, uio);
++}
++
++static int
++bt_cdev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	uint8_t tmp[260];
++	int n = (int)uio_resid(uio);
++	int err;
++
++	if (n <= 0) {
++		return 0;
++	}
++	if (n > (int)sizeof(tmp)) {
++		n = (int)sizeof(tmp);
++	}
++	err = uiomove((char *)tmp, n, uio);
++	if (err != 0) {
++		return err;
++	}
++	bt_uart_tx(tmp, (uint32_t)n);
++	return 0;
++}
++
++static struct cdevsw bt_cdevsw = {
++	.d_open       = bt_cdev_open,
++	.d_close      = bt_cdev_close,
++	.d_read       = bt_cdev_read,
++	.d_write      = bt_cdev_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_TTY,
++};
++
++static void
++bt_wcn3990_init_once(void)
++{
++	vm_offset_t gcc_va, tlmm_va;
++	static const uint8_t hci_reset[4] = { 0x01u, 0x03u, 0x0cu, 0x00u };
++	int maj;
++
++	if (bt_st.init_done) {
++		return;
++	}
++	bt_st.init_done = TRUE;
++
++	gcc_va = ml_io_map(GCC_PA, GCC_SIZE);
++	tlmm_va = ml_io_map(TLMM_CENTER_PA + TLMM_BT_OFF, TLMM_BT_SIZE);
++	bt_st.uart_va = ml_io_map(BT_UART_PA, BT_UART_SIZE);
++	if (gcc_va == 0 || tlmm_va == 0 || bt_st.uart_va == 0) {
++		printf("SWEET BT: MMIO map failed\n");
++		return;
++	}
++
++	/* 1. Enable GCC_BLSP2_AHB_CLK (0x52004 bit 15) + BLSP2_UART1_APPS_CLK (1.8432MHz MND) */
++	cell_mmio_w32(gcc_va, 0x52004u, cell_mmio_r32(gcc_va, 0x52004u) | (1u << 15));
++	cell_mmio_w32(gcc_va, 0x27010u, (2u << 12)); /* CFG_RCGR: XO(0), dual-edge MND */
++	cell_mmio_w32(gcc_va, 0x27014u, 0x0018u);    /* M = 24 */
++	cell_mmio_w32(gcc_va, 0x27018u, 0xff1du);    /* NOT(N - M) = ~(250 - 24) */
++	cell_mmio_w32(gcc_va, 0x2701cu, 0xff05u);    /* NOT(D) = ~250 */
++	cell_mmio_w32(gcc_va, 0x2700cu, 0x0001u);    /* CMD_RCGR UPDATE */
++	delay(20);
++	cell_mmio_w32(gcc_va, 0x27004u, cell_mmio_r32(gcc_va, 0x27004u) | 1u);
++	delay(20);
++
++	/* 2. Mux TLMM CENTER GPIO 16(TX), 17(RX), 18(CTS), 19(RFR) -> func 1 (blsp_uart5) */
++	cell_mmio_w32(tlmm_va, 0x0000u, (1u << 2));         /* GPIO 16 TX: func1, no-pull */
++	cell_mmio_w32(tlmm_va, 0x1000u, (1u << 2) | 3u);    /* GPIO 17 RX: func1, pull-up */
++	cell_mmio_w32(tlmm_va, 0x2000u, (1u << 2) | 3u);    /* GPIO 18 CTS: func1, pull-up */
++	cell_mmio_w32(tlmm_va, 0x3000u, (1u << 2));         /* GPIO 19 RFR: func1, no-pull */
++
++	/* 3. Init UARTDM v1.4 at 115200 8N1 with HW flow control */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x10u); /* RESET_RX */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x20u); /* RESET_TX */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x30u); /* RESET_ERR */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x40u); /* RESET_BRK */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_DMEN, 0u);
++	cell_mmio_w32(bt_st.uart_va, UARTDM_IMR, 0u);
++	cell_mmio_w32(bt_st.uart_va, UARTDM_MR1, 0xc0u); /* RX_RDY_CTL | CTS_CTL */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_MR2, 0x34u); /* 8N1 */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CSR, 0xffu); /* 115200 baud */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x05u);  /* TX_EN | RX_EN */
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x800u); /* SET_RFR (ready) */
++
++	/* 4. Probe WCN3990 BT core with HCI_Reset (01 03 0C 00) */
++	bt_uart_tx(hci_reset, sizeof(hci_reset));
++	for (uint32_t t = 0; t < 50u; t++) {
++		delay(1000);
++		bt_uart_drain_rx();
++		if (bt_st.rx_head != bt_st.rx_tail) {
++			bt_st.hci_alive = TRUE;
++			break;
++		}
++	}
++
++	/* 5. Expose /dev/uart.bluetooth & /dev/bt.h4 for iOS bluetoothd */
++	maj = cdevsw_add(-1, &bt_cdevsw);
++	if (maj >= 0) {
++		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
++		    0666, "uart.bluetooth");
++		(void)devfs_make_node(makedev(maj, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
++		    0666, "bt.h4");
++	}
++	printf("SWEET BT: *** WCN3990 BLSP2_UART1 (0x0c1af000) UP, /dev/uart.bluetooth + /dev/bt.h4 (maj=%d, hci_rx=%u) ***\n",
++	    maj, (unsigned)((bt_st.rx_head - bt_st.rx_tail) & (sizeof(bt_st.rx_ring) - 1u)));
++}
++
+ static void
+ cell_cdev_init_once(void)
+ {
+@@ -3672,6 +3895,7 @@
+ 		cell_st.cdev_ready = TRUE;
+ 		printf("SWEET CELL: /dev/lavender-cell + /dev/dlci.spi-baseband.{0,extra_0} ready (major %d)\n", maj);
+ 	}
++	bt_wcn3990_init_once();
+ }
+ 
+ static void
+@@ -4098,6 +4322,7 @@
+ cell_poll(unsigned ms)
+ {
+ 	cell_bam_rx_poll();
++	bt_uart_drain_rx();
+ 	if (ms - cell_st.last_poll_ms < 5000u) {
+ 		return;
+ 	}
