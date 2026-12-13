@@ -10,8 +10,9 @@ Subject: [PATCH 0758] lavender: bring up WCN3990 Bluetooth BLSP2 UART1 (0x0c1af0
      + /dev/bt.h4 for iOS bluetoothd, draining RX FIFO on every poll tick.
 
 ---
---- a/drivers/wifi/lavender_wlan.c
-+++ b/drivers/wifi/lavender_wlan.c
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
 @@ -3654,6 +3654,229 @@
  	.d_type     = D_TTY,
  };

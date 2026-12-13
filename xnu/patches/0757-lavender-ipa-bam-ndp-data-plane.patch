@@ -13,8 +13,9 @@ Subject: [PATCH 0757] lavender: implement IPAv2.6L (0x147C0000) + BAM-NDP (0x147
      ifnet_input().
 
 ---
---- a/drivers/wifi/lavender_wlan.c
-+++ b/drivers/wifi/lavender_wlan.c
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
 @@ -2938,6 +2938,7 @@
  #define QMI_SVC_DMS       0x02u
  #define QMI_SVC_NAS       0x03u
