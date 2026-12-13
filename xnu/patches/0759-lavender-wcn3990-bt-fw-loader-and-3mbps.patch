@@ -1,0 +1,234 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH] lavender: WCN3990 Bluetooth EDL RAM/NVM TLV firmware loader + 3 Mbps baud switch on BLSP2 UART1
+
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3684,10 +3684,150 @@
+ static struct {
+ 	boolean_t init_done;
+ 	boolean_t hci_alive;
++	boolean_t fw_loaded;
++	boolean_t nvm_loaded;
++	boolean_t baud_3m;
++	uint32_t soc_ver;
++	uint8_t bdaddr[6];
++	vm_offset_t gcc_va;
+ 	vm_offset_t uart_va;
+ 	uint8_t rx_ring[2048];
+ 	uint32_t rx_head, rx_tail;
+ } bt_st;
++
++static uint32_t
++bt_rx_avail(void)
++{
++	return (bt_st.rx_head - bt_st.rx_tail) & (sizeof(bt_st.rx_ring) - 1u);
++}
++
++static uint32_t
++bt_rx_pop(uint8_t *dst, uint32_t max_len)
++{
++	uint32_t n = 0;
++	while (n < max_len && bt_st.rx_tail != bt_st.rx_head) {
++		dst[n++] = bt_st.rx_ring[bt_st.rx_tail];
++		bt_st.rx_tail = (bt_st.rx_tail + 1u) & (sizeof(bt_st.rx_ring) - 1u);
++	}
++	return n;
++}
++
++static void
++bt_rx_flush(void)
++{
++	bt_uart_drain_rx();
++	bt_st.rx_tail = bt_st.rx_head;
++}
++
++static uint32_t
++bt_wait_rx(uint8_t *dst, uint32_t max_len, uint32_t timeout_ms)
++{
++	for (uint32_t t = 0; t < timeout_ms; t++) {
++		bt_uart_drain_rx();
++		if (bt_rx_avail() >= 4u) {
++			delay(1000);
++			bt_uart_drain_rx();
++			return bt_rx_pop(dst, max_len);
++		}
++		delay(1000);
++	}
++	bt_uart_drain_rx();
++	return bt_rx_pop(dst, max_len);
++}
++
++/*
++ * Switch GCC blsp2_uart1_apps_clk_src (0x2700c) to 48.0 MHz from GPLL0 (600 MHz,
++ * HID_DIV=24 => 2*600/25 = 48.0 MHz; UARTDM_CSR=0xff => 48MHz/16 = 3.0 Mbps),
++ * verified against MiCode/Xiaomi_Kernel_OpenSource lavender-q-oss gcc-sdm660.c.
++ */
++static void
++bt_uart_set_baud_3m(vm_offset_t gcc_va)
++{
++	cell_mmio_w32(gcc_va, 0x27010u, (1u << 8) | 24u); /* SRC_SEL=1 (GPLL0), HID_DIV=24 */
++	cell_mmio_w32(gcc_va, 0x27014u, 0u);
++	cell_mmio_w32(gcc_va, 0x27018u, 0u);
++	cell_mmio_w32(gcc_va, 0x2701cu, 0u);
++	cell_mmio_w32(gcc_va, 0x2700cu, 0x0001u); /* CMD_RCGR UPDATE */
++	delay(50);
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CSR, 0xffu);
++	bt_st.baud_3m = TRUE;
++}
++
++static void
++bt_uart_set_baud_115k(vm_offset_t gcc_va)
++{
++	cell_mmio_w32(gcc_va, 0x27010u, (2u << 12)); /* XO(0), dual-edge MND */
++	cell_mmio_w32(gcc_va, 0x27014u, 0x0018u);    /* M = 24 */
++	cell_mmio_w32(gcc_va, 0x27018u, 0xff1du);    /* NOT(N - M) */
++	cell_mmio_w32(gcc_va, 0x2701cu, 0xff05u);    /* NOT(D) */
++	cell_mmio_w32(gcc_va, 0x2700cu, 0x0001u);    /* CMD_RCGR UPDATE */
++	delay(50);
++	cell_mmio_w32(bt_st.uart_va, UARTDM_CSR, 0xffu);
++	bt_st.baud_3m = FALSE;
++}
++
++/*
++ * Download a Qualcomm WCN3990 TLV firmware/NVM image (crbtfw21.tlv / crnv21.bin)
++ * over HCI_VS_EDL_PATCH_CMD (opcode 0xFC00, sub-cmd 0x1E) in 245-byte segments.
++ */
++static boolean_t
++bt_wcn3990_download_tlv(const char *const *names, uint32_t n_names, boolean_t is_patch)
++{
++	const char *found = NULL;
++	uint32_t sz = 0;
++	uint8_t *buf = NULL;
++	uint8_t hdr[4];
++	uint32_t off = 4u, remain = 0, sent = 0, segs = 0;
++	uint8_t pkt[256];
++	uint8_t rsp[64];
++
++	for (uint32_t i = 0; i < n_names; i++) {
++		if (lavender_modem_fw_size(names[i], &sz) == 0 && sz > 44u && sz <= (512u << 10)) {
++			found = names[i];
++			break;
++		}
++	}
++	if (found == NULL) {
++		return FALSE;
++	}
++	if (kmem_alloc(kernel_map, (vm_offset_t *)&buf, sz, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || buf == NULL) {
++		return FALSE;
++	}
++	if (lavender_modem_fw_read(found, 0, buf, sz) != (int)sz) {
++		kmem_free(kernel_map, (vm_offset_t)buf, sz);
++		return FALSE;
++	}
++	memcpy(hdr, buf, 4);
++	remain = (uint32_t)hdr[1] | ((uint32_t)hdr[2] << 8) | ((uint32_t)hdr[3] << 16);
++	if (remain == 0 || remain + 4u > sz) {
++		remain = sz - 4u;
++	}
++	if (is_patch && remain > 40u) {
++		/* Skip 40-byte WCN3990 TLV patch header (tlv_type_patch) */
++		off += 40u;
++		remain -= 40u;
++	}
++	while (remain > 0) {
++		uint32_t chunk = (remain > 245u) ? 245u : remain;
++		pkt[0] = 0x01u; /* H4 HCI_COMMAND */
++		pkt[1] = 0x00u; /* EDL_PATCH_CMD_OPCODE = 0xFC00 */
++		pkt[2] = 0xfcu;
++		pkt[3] = (uint8_t)(chunk + 2u);
++		pkt[4] = 0x1eu; /* EDL_PATCH_TLV_REQ_CMD */
++		pkt[5] = (uint8_t)chunk;
++		memcpy(&pkt[6], buf + off, chunk);
++		bt_rx_flush();
++		bt_uart_tx(pkt, chunk + 6u);
++		(void)bt_wait_rx(rsp, sizeof(rsp), 15u);
++		off += chunk;
++		remain -= chunk;
++		sent += chunk;
++		segs++;
++	}
++	kmem_free(kernel_map, (vm_offset_t)buf, sz);
++	printf("SWEET BT: downloaded %s (%u bytes in %u EDL segments)\n", found, sent, segs);
++	return TRUE;
++}
+ 
+ static void
+ bt_uart_drain_rx(void)
+@@ -3854,14 +3994,55 @@
+ 	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x05u);  /* TX_EN | RX_EN */
+ 	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x800u); /* SET_RFR (ready) */
+ 
+-	/* 4. Probe WCN3990 BT core with HCI_Reset (01 03 0C 00) */
+-	bt_uart_tx(hci_reset, sizeof(hci_reset));
+-	for (uint32_t t = 0; t < 50u; t++) {
+-		delay(1000);
+-		bt_uart_drain_rx();
+-		if (bt_st.rx_head != bt_st.rx_tail) {
++	/* 4. WCN3990 boot-pulse + EDL version probe + 3 Mbps baud switch + TLV FW/NVM loader */
++	bt_st.gcc_va = gcc_va;
++	{
++		static const uint8_t wake_pulse[1] = { 0x00u };
++		static const uint8_t edl_ver_req[5] = { 0x01u, 0x00u, 0xfcu, 0x01u, 0x19u };
++		static const uint8_t edl_baud_3m[5] = { 0x01u, 0x48u, 0xfcu, 0x01u, 0x11u };
++		static const uint8_t hci_rd_bdaddr[4] = { 0x01u, 0x09u, 0x10u, 0x00u };
++		static const char *const fw_names[] = { "crbtfw21.tlv", "crbtfw32.tlv", "crbtfw11.tlv" };
++		static const char *const nvm_names[] = { "crnv21.bin", "crnv32.bin", "crnv11.bin" };
++		uint8_t rsp[64];
++		uint32_t rlen;
++
++		/* 4a. Wake WCN3990 ROM and query SoC/ROM version */
++		bt_uart_tx(wake_pulse, sizeof(wake_pulse));
++		delay(15000);
++		bt_rx_flush();
++		bt_uart_tx(edl_ver_req, sizeof(edl_ver_req));
++		rlen = bt_wait_rx(rsp, sizeof(rsp), 80u);
++		if (rlen >= 12u) {
+ 			bt_st.hci_alive = TRUE;
+-			break;
++			memcpy(&bt_st.soc_ver, &rsp[4], 4);
++			printf("SWEET BT: WCN3990 EDL ver rsp len=%u soc=0x%08x\n", rlen, bt_st.soc_ver);
++			/* 4b. Switch WCN3990 + BLSP2 UART1 to 3.0 Mbps for fast TLV download */
++			bt_rx_flush();
++			bt_uart_tx(edl_baud_3m, sizeof(edl_baud_3m));
++			delay(10000);
++			bt_uart_set_baud_3m(gcc_va);
++			rlen = bt_wait_rx(rsp, sizeof(rsp), 50u);
++			if (rlen == 0) {
++				/* Fallback to 115200 if ROM didn't ACK 3 Mbps */
++				bt_uart_set_baud_115k(gcc_va);
++			}
++			/* 4c. Download RAM patch (crbtfw*.tlv) and NVM config (crnv*.bin) */
++			bt_st.fw_loaded = bt_wcn3990_download_tlv(fw_names, 3u, TRUE);
++			bt_st.nvm_loaded = bt_wcn3990_download_tlv(nvm_names, 3u, FALSE);
++		}
++
++		/* 4d. Send standard HCI_Reset + HCI_Read_BD_ADDR */
++		bt_rx_flush();
++		bt_uart_tx(hci_reset, sizeof(hci_reset));
++		rlen = bt_wait_rx(rsp, sizeof(rsp), 80u);
++		if (rlen >= 4u) {
++			bt_st.hci_alive = TRUE;
++		}
++		bt_rx_flush();
++		bt_uart_tx(hci_rd_bdaddr, sizeof(hci_rd_bdaddr));
++		rlen = bt_wait_rx(rsp, sizeof(rsp), 50u);
++		if (rlen >= 13u && rsp[0] == 0x04u && rsp[1] == 0x0eu && rsp[6] == 0x00u) {
++			memcpy(bt_st.bdaddr, &rsp[7], 6);
+ 		}
+ 	}
+ 
+@@ -3873,8 +4054,11 @@
+ 		(void)devfs_make_node(makedev(maj, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+ 		    0666, "bt.h4");
+ 	}
+-	printf("SWEET BT: *** WCN3990 BLSP2_UART1 (0x0c1af000) UP, /dev/uart.bluetooth + /dev/bt.h4 (maj=%d, hci_rx=%u) ***\n",
+-	    maj, (unsigned)((bt_st.rx_head - bt_st.rx_tail) & (sizeof(bt_st.rx_ring) - 1u)));
++	printf("SWEET BT: *** WCN3990 BLSP2_UART1 UP (maj=%d alive=%u baud3m=%u fw=%u nvm=%u bd=%02x:%02x:%02x:%02x:%02x:%02x) ***\n",
++	    maj, bt_st.hci_alive ? 1u : 0u, bt_st.baud_3m ? 1u : 0u,
++	    bt_st.fw_loaded ? 1u : 0u, bt_st.nvm_loaded ? 1u : 0u,
++	    bt_st.bdaddr[5], bt_st.bdaddr[4], bt_st.bdaddr[3],
++	    bt_st.bdaddr[2], bt_st.bdaddr[1], bt_st.bdaddr[0]);
+ }
+ 
+ static void

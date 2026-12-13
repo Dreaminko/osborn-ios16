@@ -1,0 +1,62 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH] lavender: kernel SIOCAIFADDR + default route auto-configuration on pdp_ip0 from QMI WDS runtime IPv4
+
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -60,6 +60,10 @@
+ #include <net/if.h>
+ #include <net/if_types.h>
+ #include <net/kpi_interface.h>
++#include <netinet/in.h>
++#include <netinet/in_var.h>
++#include <net/route.h>
++#include <sys/kpi_socket.h>
+ #include <kern/locks.h>
+ #include <arm/caches_internal.h>
+ #include <vm/vm_kern.h>
+@@ -3215,6 +3219,44 @@
+ 			    (cell_st.ipv4_dns1 >> 24) & 0xffu, (cell_st.ipv4_dns1 >> 16) & 0xffu,
+ 			    (cell_st.ipv4_dns1 >> 8) & 0xffu, cell_st.ipv4_dns1 & 0xffu,
+ 			    cell_st.pdp_mtu);
++			/* Auto-configure pdp_ip0 IPv4 address, netmask, peer GW, and default route */
++			if (cell_st.pdp_ifp != NULL && cell_st.ipv4_addr != 0) {
++				socket_t so = NULL;
++				int ierr = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++				if (ierr == 0 && so != NULL) {
++					struct in_aliasreq ifra;
++					bzero(&ifra, sizeof(ifra));
++					strlcpy(ifra.ifra_name, "pdp_ip0", sizeof(ifra.ifra_name));
++					ifra.ifra_addr.sin_len = sizeof(struct sockaddr_in);
++					ifra.ifra_addr.sin_family = AF_INET;
++					ifra.ifra_addr.sin_addr.s_addr = htonl(cell_st.ipv4_addr);
++					ifra.ifra_broadaddr.sin_len = sizeof(struct sockaddr_in);
++					ifra.ifra_broadaddr.sin_family = AF_INET;
++					ifra.ifra_broadaddr.sin_addr.s_addr = htonl(
++					    cell_st.ipv4_gw ? cell_st.ipv4_gw : cell_st.ipv4_addr);
++					ifra.ifra_mask.sin_len = sizeof(struct sockaddr_in);
++					ifra.ifra_mask.sin_family = AF_INET;
++					ifra.ifra_mask.sin_addr.s_addr = htonl(
++					    cell_st.ipv4_mask ? cell_st.ipv4_mask : 0xffffffffu);
++					ierr = sock_ioctl(so, SIOCAIFADDR, &ifra);
++					sock_close(so);
++				}
++				(void)ifnet_set_flags(cell_st.pdp_ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++				int rerr = -1;
++				if (ierr == 0 && cell_st.ipv4_gw != 0) {
++					struct sockaddr_in dst, gw, mask;
++					bzero(&dst, sizeof(dst));
++					bzero(&gw, sizeof(gw));
++					bzero(&mask, sizeof(mask));
++					dst.sin_len = gw.sin_len = mask.sin_len = sizeof(struct sockaddr_in);
++					dst.sin_family = gw.sin_family = mask.sin_family = AF_INET;
++					gw.sin_addr.s_addr = htonl(cell_st.ipv4_gw);
++					rerr = rtrequest(RTM_ADD, (struct sockaddr *)&dst,
++					    (struct sockaddr *)&gw, (struct sockaddr *)&mask,
++					    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
++				}
++				printf("SWEET CELL: *** pdp_ip0 AUTO-CONFIG SIOCAIFADDR=%d RTADD=%d ***\n", ierr, rerr);
++			}
+ 		}
+ 	} else if (dst_port == PORT_CELL_IPA) {
+ 		cell_st.ipa_ready = TRUE;
