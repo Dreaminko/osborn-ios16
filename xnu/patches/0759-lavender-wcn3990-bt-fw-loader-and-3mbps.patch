@@ -4,7 +4,7 @@ Subject: [PATCH] lavender: WCN3990 Bluetooth EDL RAM/NVM TLV firmware loader + 3
 diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 --- a/bsd/dev/lavender_wlan.c
 +++ b/bsd/dev/lavender_wlan.c
-@@ -3684,10 +3684,150 @@
+@@ -3684,10 +3684,156 @@
  static struct {
  	boolean_t init_done;
  	boolean_t hci_alive;
@@ -18,6 +18,9 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
  	uint8_t rx_ring[2048];
  	uint32_t rx_head, rx_tail;
  } bt_st;
++
++static void bt_uart_drain_rx(void);
++static void bt_uart_tx(const uint8_t *data, uint32_t len);
 +
 +static uint32_t
 +bt_rx_avail(void)
@@ -114,11 +117,14 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 +	if (found == NULL) {
 +		return FALSE;
 +	}
-+	if (kmem_alloc(kernel_map, (vm_offset_t *)&buf, sz, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || buf == NULL) {
++	vm_size_t alloc_sz = (vm_size_t)round_page(sz);
++	vm_offset_t kva = 0;
++	if (kmem_alloc(kernel_map, &kva, alloc_sz, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || kva == 0) {
 +		return FALSE;
 +	}
++	buf = (uint8_t *)kva;
 +	if (lavender_modem_fw_read(found, 0, buf, sz) != (int)sz) {
-+		kmem_free(kernel_map, (vm_offset_t)buf, sz);
++		kmem_free(kernel_map, kva, alloc_sz);
 +		return FALSE;
 +	}
 +	memcpy(hdr, buf, 4);
@@ -148,14 +154,14 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 +		sent += chunk;
 +		segs++;
 +	}
-+	kmem_free(kernel_map, (vm_offset_t)buf, sz);
++	kmem_free(kernel_map, kva, alloc_sz);
 +	printf("SWEET BT: downloaded %s (%u bytes in %u EDL segments)\n", found, sent, segs);
 +	return TRUE;
 +}
  
  static void
  bt_uart_drain_rx(void)
-@@ -3854,14 +3994,55 @@
+@@ -3854,14 +4000,55 @@
  	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x05u);  /* TX_EN | RX_EN */
  	cell_mmio_w32(bt_st.uart_va, UARTDM_CR, 0x800u); /* SET_RFR (ready) */
  
@@ -218,7 +224,7 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
  		}
  	}
  
-@@ -3873,8 +4054,11 @@
+@@ -3873,8 +4060,11 @@
  		(void)devfs_make_node(makedev(maj, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
  		    0666, "bt.h4");
  	}

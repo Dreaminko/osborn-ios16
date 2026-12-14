@@ -3737,6 +3737,9 @@ static struct {
 	uint32_t rx_head, rx_tail;
 } bt_st;
 
+static void bt_uart_drain_rx(void);
+static void bt_uart_tx(const uint8_t *data, uint32_t len);
+
 static uint32_t
 bt_rx_avail(void)
 {
@@ -3832,11 +3835,14 @@ bt_wcn3990_download_tlv(const char *const *names, uint32_t n_names, boolean_t is
 	if (found == NULL) {
 		return FALSE;
 	}
-	if (kmem_alloc(kernel_map, (vm_offset_t *)&buf, sz, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || buf == NULL) {
+	vm_size_t alloc_sz = (vm_size_t)round_page(sz);
+	vm_offset_t kva = 0;
+	if (kmem_alloc(kernel_map, &kva, alloc_sz, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || kva == 0) {
 		return FALSE;
 	}
+	buf = (uint8_t *)kva;
 	if (lavender_modem_fw_read(found, 0, buf, sz) != (int)sz) {
-		kmem_free(kernel_map, (vm_offset_t)buf, sz);
+		kmem_free(kernel_map, kva, alloc_sz);
 		return FALSE;
 	}
 	memcpy(hdr, buf, 4);
@@ -3866,7 +3872,7 @@ bt_wcn3990_download_tlv(const char *const *names, uint32_t n_names, boolean_t is
 		sent += chunk;
 		segs++;
 	}
-	kmem_free(kernel_map, (vm_offset_t)buf, sz);
+	kmem_free(kernel_map, kva, alloc_sz);
 	printf("SWEET BT: downloaded %s (%u bytes in %u EDL segments)\n", found, sent, segs);
 	return TRUE;
 }
