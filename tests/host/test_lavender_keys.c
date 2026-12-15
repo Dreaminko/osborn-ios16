@@ -111,11 +111,25 @@ sweet_hid_key(int key, int down)
  * leaves the infinite loop after the last step. */
 static jmp_buf loop_exit;
 static unsigned tick;
+static int test_osborn_mode;
+static volatile uint32_t *voldn_io_reg, *smart_io_reg;
 
 wait_result_t
 thread_block(thread_continue_t continuation)
 {
 	(void)continuation;
+	if (test_osborn_mode) {
+		switch (++tick) {
+		case 1: pon_rt = 1; break;                              /* power down */
+		case 2: pon_rt = 0; break;                              /* power up */
+		case 3: pon_rt = 2; break;                              /* vol+ down (RESIN) */
+		case 4: pon_rt = 0; *voldn_io_reg = 0; break;           /* vol+ up, vol- down */
+		case 5: *voldn_io_reg = 1; *smart_io_reg = 0; break;    /* vol- up, smart/home down */
+		case 6: *smart_io_reg = 1; break;                       /* smart/home up */
+		default: longjmp(loop_exit, 1);
+		}
+		return 0;
+	}
 	switch (++tick) {
 	case 1: pon_rt = 1; break;              /* power down */
 	case 2: pon_rt = 0; break;              /* power up */
@@ -236,6 +250,49 @@ main(void)
 	*mock_reg(CORE_PA) = 0x50000000u;
 	sweet_keys_init();
 	CHECK(mock_nthreads == 0, "v5 arbiter accepted by the v3 driver");
+
+	/* 0800: osborn mode (Power=KPDPWR, Vol+=RESIN, Vol-=TLMM42, Home=TLMM44). */
+	{
+		*mock_reg(CORE_PA) = 0x30000000u;
+		uint32_t *voldn = (uint32_t *)mock_add_region(OSBORN_TLMM_SOUTH_PA + OSBORN_VOLDN_GPIO * 0x1000u, 0x1000);
+		uint32_t *smart = (uint32_t *)mock_add_region(OSBORN_TLMM_SOUTH_PA + OSBORN_SMART_GPIO * 0x1000u, 0x1000);
+		voldn[0] = (2u << 2) | (1u << 9);
+		voldn[1] = 1u;
+		smart[0] = (2u << 2) | (1u << 9);
+		smart[1] = 1u;
+		voldn_io_reg = &voldn[1];
+		smart_io_reg = &smart[1];
+
+		mock_bootarg_osborn = 1;
+		keys_started = false;
+		mock_nthreads = 0;
+		sweet_keys_init();
+		CHECK(keys_osborn && keys_gpio_chan == 0 && mock_nthreads == 1,
+		    "osborn keys init failed");
+		CHECK((voldn[0] & ((0xfu << 2) | (1u << 9) | 3u)) == 3u,
+		    "osborn TLMM42 ctrl 0x%x", voldn[0]);
+		CHECK((smart[0] & ((0xfu << 2) | (1u << 9) | 3u)) == 3u,
+		    "osborn TLMM44 ctrl 0x%x", smart[0]);
+
+		test_osborn_mode = 1;
+		tick = 0;
+		hid_nevents = 0;
+		pon_rt = 0;
+		if (setjmp(loop_exit) == 0) {
+			keys_thread(NULL, 0);
+		}
+		static const int owant[][2] = {
+			{0, 1}, {0, 0}, {1, 1}, {1, 0}, {2, 1}, {2, 0}, {3, 1}, {3, 0}
+		};
+		CHECK(hid_nevents == 8, "osborn HID events %u, want 8", hid_nevents);
+		for (unsigned i = 0; i < 8 && i < hid_nevents; i++) {
+			CHECK(hid_events[i][0] == owant[i][0] && hid_events[i][1] == owant[i][1],
+			    "osborn event %u = key %d down %d, want key %d down %d", i,
+			    hid_events[i][0], hid_events[i][1], owant[i][0], owant[i][1]);
+		}
+		test_osborn_mode = 0;
+		mock_bootarg_osborn = -1;
+	}
 
 	if (mock_failures) {
 		fprintf(stderr, "test_lavender_keys: %u failure(s)\n", mock_failures);

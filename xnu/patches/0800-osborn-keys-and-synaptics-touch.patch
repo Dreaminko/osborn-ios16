@@ -1,0 +1,660 @@
+From: port_ios osborn
+Subject: [PATCH 0800] osborn: PM660/TLMM physical buttons and QUP4 Synaptics DSX touch
+
+Runtime-gated by the osborn boot-arg (lavender/whyred/topaz remain unchanged):
+- bsd/dev/sweet_keys.c: Power = PM660 PON KPDPWR, Vol+ = PM660 PON RESIN,
+  Vol- = TLMM SOUTH GPIO 42 (0x0312A000, active-low), Smart Key (Home) =
+  TLMM SOUTH GPIO 44 (0x0312C000, active-low), preserving 0708 3s Vol+/Vol- combo.
+- bsd/dev/santoni_touch.c: QUP4 bit-bang I2C on TLMM NORTH GPIO 14 (SDA) and
+  GPIO 15 (SCL), scan/skip non-DSX slaves (nxu8010@44), Synaptics DSX RMI4
+  F01/F12 identify & polling at 0x4b with 1080x2160 panel mapping and flip mask.
+
+diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
+index f2eabe1..1521c7b 100644
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -80,6 +80,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
+ #define WHYRED_SCL		3
+ #define WHYRED_RST		66
+ #define WHYRED_IRQ		67
++#define OSBORN_SDA		14
++#define OSBORN_SCL		15
++#define OSBORN_DSX_ADDR		0x4b
+ 
+ #define TOUCH_I2C_DELAY_US	10	/* half a bit, ~50 kHz: the long
+ 					 * 65-byte read is reliable here */
+@@ -109,6 +112,7 @@ struct touch_pin {
+ 
+ static struct touch_pin touch_sda, touch_scl;
+ static int touch_probe_done;
++static int touch_osborn;
+ 
+ /*
+  * Re-mux one pad as a plain GPIO with the internal pull-up on. Returns the
+@@ -486,6 +490,28 @@ dsx_read(uint8_t addr, uint16_t reg, uint8_t *buf, int len)
+ 	return dsx_read_ex(addr, reg, buf, len, 1, 1);
+ }
+ 
++static int
++dsx_write_reg(uint8_t addr, uint16_t reg, uint8_t val)
++{
++	int ok = 1;
++
++	i2c_start();
++	ok &= i2c_write((uint8_t)(addr << 1));
++	ok &= i2c_write(0xff);
++	ok &= i2c_write((uint8_t)((reg >> 8) & 0xff));
++	i2c_stop();
++	if (!ok) {
++		return EIO;
++	}
++
++	i2c_start();
++	ok &= i2c_write((uint8_t)(addr << 1));
++	ok &= i2c_write((uint8_t)(reg & 0xff));
++	ok &= i2c_write(val);
++	i2c_stop();
++	return ok ? 0 : EIO;
++}
++
+ /* Hex plus printable text: the product and build strings are ASCII. */
+ static void
+ dsx_dump(const char *what, uint16_t reg, const uint8_t *b, int len)
+@@ -1355,6 +1381,313 @@ santoni_touch_start_thread(void)
+ 	    touch_max_x, touch_max_y);
+ }
+ 
++/*
++ * 0800: Smartisan Nut Pro 2 (osborn) Synaptics DSX RMI4 driver at 0x4b on
++ * QUP4 bit-bang (TLMM NORTH GPIO 14 SDA, GPIO 15 SCL, GPIO 66 RST, GPIO 67 IRQ).
++ */
++#define OSBORN_DSX_MAX_FINGERS	5u
++
++struct osborn_dsx {
++	uint8_t addr;
++	uint16_t f01_query;
++	uint16_t f01_ctrl;
++	uint16_t f01_data;
++	uint16_t f12_query;
++	uint16_t f12_ctrl;
++	uint16_t f12_data;
++	uint16_t f12_data1_off;
++	uint32_t max_x;
++	uint32_t max_y;
++	uint32_t flip_mask;
++	int found_f01;
++	int found_f12;
++};
++
++static struct osborn_dsx osborn_dsx_state;
++
++static unsigned
++osborn_popcount8(uint8_t v)
++{
++	unsigned c = 0;
++
++	while (v) {
++		c += v & 1u;
++		v >>= 1;
++	}
++	return c;
++}
++
++static void
++osborn_dsx_identify(uint8_t addr, struct osborn_dsx *d)
++{
++	uint8_t b[DSX_F01_QUERY_LEN];
++	uint16_t page;
++
++	d->addr = addr;
++	d->f01_query = d->f01_ctrl = d->f01_data = 0;
++	d->f12_query = d->f12_ctrl = d->f12_data = 0;
++	d->f12_data1_off = 1;
++	d->max_x = 1080;
++	d->max_y = 2160;
++	d->flip_mask = 3;
++	d->found_f01 = 0;
++	d->found_f12 = 0;
++
++	for (page = 0; page < 4u; page++) {
++		uint16_t p;
++
++		for (p = DSX_PDT_START; p >= 0x05u; p = (uint16_t)(p - DSX_PDT_ENTRY_SIZE)) {
++			uint16_t reg = (uint16_t)((page << 8) | p);
++			uint8_t fn;
++
++			if (dsx_read(addr, reg, b, DSX_PDT_ENTRY_SIZE) != 0) {
++				printf("OSBORN TOUCH: dsx pdt read failed at 0x%04x\n", reg);
++				break;
++			}
++			fn = b[5];
++			if (fn == 0u) {
++				break;
++			}
++			printf("OSBORN TOUCH: page %u fn %02x q=%02x cmd=%02x ctrl=%02x data=%02x intr=%u\n",
++			    page, fn, b[0], b[1], b[2], b[3], b[4] & 7u);
++			if (fn == 0x01u && !d->found_f01) {
++				d->f01_query = (uint16_t)((page << 8) | b[0]);
++				d->f01_ctrl = (uint16_t)((page << 8) | b[2]);
++				d->f01_data = (uint16_t)((page << 8) | b[3]);
++				d->found_f01 = 1;
++			} else if (fn == 0x12u && !d->found_f12) {
++				d->f12_query = (uint16_t)((page << 8) | b[0]);
++				d->f12_ctrl = (uint16_t)((page << 8) | b[2]);
++				d->f12_data = (uint16_t)((page << 8) | b[3]);
++				d->found_f12 = 1;
++			}
++		}
++	}
++
++	if (!d->found_f01) {
++		printf("OSBORN TOUCH: no F01 found at 0x%02x\n", addr);
++		return;
++	}
++	if (dsx_read(addr, d->f01_query, b, DSX_F01_QUERY_LEN) == 0) {
++		dsx_dump("f01", d->f01_query, b, DSX_F01_QUERY_LEN);
++		printf("OSBORN TOUCH: mfg=%u product=\"%.*s\" build=%02x%02x%02x\n",
++		    b[0], DSX_PRODUCT_ID_SIZE, &b[DSX_PRODUCT_ID_OFFSET],
++		    b[18], b[19], b[20]);
++	}
++	{
++		uint8_t ctrl0 = 0;
++
++		if (dsx_read(addr, d->f01_ctrl, &ctrl0, 1) == 0) {
++			printf("OSBORN TOUCH: f01_ctrl0=0x%02x\n", ctrl0);
++			if ((ctrl0 & 0x03u) != 0u || (ctrl0 & 0x80u) == 0u) {
++				uint8_t want = (uint8_t)((ctrl0 & ~0x03u) | 0x80u);
++				int werr = dsx_write_reg(addr, d->f01_ctrl, want);
++				printf("OSBORN TOUCH: f01_ctrl0 -> 0x%02x (err %d)\n",
++				    want, werr);
++			}
++		}
++	}
++
++	if (d->found_f12) {
++		uint8_t q[16], size_q5 = 0, size_q8 = 0, q5[16], q8[16], c8[4];
++		unsigned ctrl8_off = 0;
++
++		for (unsigned i = 0; i < 16u; i++) {
++			q[i] = q5[i] = q8[i] = 0;
++		}
++		if (dsx_read(addr, d->f12_query, q, 9) == 0) {
++			dsx_dump("f12q0..8", d->f12_query, q, 9);
++		}
++		if (dsx_read(addr, (uint16_t)(d->f12_query + 4u), &size_q5, 1) == 0 &&
++		    size_q5 > 0u && size_q5 <= 16u &&
++		    dsx_read(addr, (uint16_t)(d->f12_query + 5u), q5, (int)size_q5) == 0) {
++			dsx_dump("f12q5", (uint16_t)(d->f12_query + 5u), q5, (int)size_q5);
++			if (size_q5 >= 3u && q5[0] >= 2u && (q5[2] & 0x01u)) {
++				ctrl8_off = osborn_popcount8(q5[1]);
++				if (dsx_read(addr, (uint16_t)(d->f12_ctrl + ctrl8_off), c8, 4) == 0) {
++					uint32_t mx = (uint32_t)c8[0] | ((uint32_t)c8[1] << 8);
++					uint32_t my = (uint32_t)c8[2] | ((uint32_t)c8[3] << 8);
++					if (mx >= 480u && mx <= 8192u && my >= 480u && my <= 8192u) {
++						d->max_x = mx;
++						d->max_y = my;
++					}
++					printf("OSBORN TOUCH: ctrl8(+%u) raw=%02x %02x %02x %02x -> max=%ux%u\n",
++					    ctrl8_off, c8[0], c8[1], c8[2], c8[3],
++					    d->max_x, d->max_y);
++				}
++			}
++		}
++		if (dsx_read(addr, (uint16_t)(d->f12_query + 7u), &size_q8, 1) == 0 &&
++		    size_q8 > 0u && size_q8 <= 16u &&
++		    dsx_read(addr, (uint16_t)(d->f12_query + 8u), q8, (int)size_q8) == 0) {
++			dsx_dump("f12q8", (uint16_t)(d->f12_query + 8u), q8, (int)size_q8);
++			if (size_q8 >= 2u && q8[0] >= 1u) {
++				d->f12_data1_off = (q8[1] & 0x01u) ? 1u : 0u;
++			}
++		}
++		printf("OSBORN TOUCH: F12 ctrl=0x%04x data=0x%04x data1_off=%u max=%ux%u\n",
++		    d->f12_ctrl, d->f12_data, d->f12_data1_off, d->max_x, d->max_y);
++	}
++}
++
++static void
++osborn_dsx_thread(void *arg, wait_result_t wr)
++{
++	uint8_t buf[OSBORN_DSX_MAX_FINGERS * 8u];
++	int active[OSBORN_DSX_MAX_FINGERS];
++	int last_x[OSBORN_DSX_MAX_FINGERS], last_y[OSBORN_DSX_MAX_FINGERS];
++	uint64_t st_start = 0, st_sum = 0, st_max = 0;
++	unsigned st_frames = 0, st_err = 0, st_events = 0, st_quiet = 0;
++	unsigned contacts = 0, event_logs = 0;
++	uint32_t idle_ms = 20, us = 0, flip = 3;
++	uint32_t panel_w, panel_h;
++
++	(void)arg;
++	(void)wr;
++	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
++	if (idle_ms < 2u || idle_ms > 200u) {
++		idle_ms = 20u;
++	}
++	if (PE_parse_boot_argn("sweetouchus", &us, sizeof(us)) && us >= 1u && us <= 100u) {
++		touch_half_bit_us = us;
++	}
++	(void)PE_parse_boot_argn("sweetouchflip", &flip, sizeof(flip));
++	osborn_dsx_state.flip_mask = flip & 3u;
++
++	panel_w = PE_state.video.v_width;
++	panel_h = PE_state.video.v_height;
++	if (panel_w < 480u || panel_w > 4096u || panel_h < 480u || panel_h > 4096u) {
++		panel_w = 1080u;
++		panel_h = 2160u;
++	}
++	for (unsigned i = 0; i < OSBORN_DSX_MAX_FINGERS; i++) {
++		active[i] = 0;
++		last_x[i] = 0;
++		last_y[i] = 0;
++	}
++	touch_spin_us(1);
++	st_start = mach_absolute_time();
++	printf("OSBORN TOUCH: DSX thread 0x%02x panel=%ux%u max=%ux%u flip=%u half_bit=%uus idle=%ums\n",
++	    osborn_dsx_state.addr, panel_w, panel_h,
++	    osborn_dsx_state.max_x, osborn_dsx_state.max_y,
++	    osborn_dsx_state.flip_mask, touch_half_bit_us, idle_ms);
++
++	for (;;) {
++		int len = (contacts > 0u) ? (int)(OSBORN_DSX_MAX_FINGERS * 8u) : 16;
++		uint64_t f0 = mach_absolute_time();
++		int err = dsx_read(osborn_dsx_state.addr,
++		    (uint16_t)(osborn_dsx_state.f12_data + osborn_dsx_state.f12_data1_off),
++		    buf, len);
++		uint64_t fdt = mach_absolute_time() - f0;
++
++		if (touch_irq_ready && pin_read(&touch_irq) == 0) {
++			uint8_t irq_sts = 0;
++			(void)dsx_read(osborn_dsx_state.addr,
++			    (uint16_t)(osborn_dsx_state.f01_data + 1u), &irq_sts, 1);
++		}
++		st_frames++;
++		st_sum += fdt;
++		if (fdt > st_max) {
++			st_max = fdt;
++		}
++		if (err) {
++			st_err++;
++		} else {
++			uint32_t mask = 0;
++			unsigned nslots = (unsigned)len / 8u;
++
++			for (unsigned s = 0; s < nslots; s++) {
++				const uint8_t *p = buf + 8u * s;
++				uint8_t obj = p[0];
++				uint32_t rx, ry;
++				int px, py;
++
++				if (obj != 1u && obj != 2u && obj != 5u && obj != 6u) {
++					continue;
++				}
++				rx = (uint32_t)p[1] | ((uint32_t)p[2] << 8);
++				ry = (uint32_t)p[3] | ((uint32_t)p[4] << 8);
++				if (rx >= osborn_dsx_state.max_x) {
++					rx = osborn_dsx_state.max_x - 1u;
++				}
++				if (ry >= osborn_dsx_state.max_y) {
++					ry = osborn_dsx_state.max_y - 1u;
++				}
++				if (osborn_dsx_state.flip_mask & 1u) {
++					rx = (osborn_dsx_state.max_x - 1u) - rx;
++				}
++				if (osborn_dsx_state.flip_mask & 2u) {
++					ry = (osborn_dsx_state.max_y - 1u) - ry;
++				}
++				px = (int)((rx * (panel_w - 1u)) / (osborn_dsx_state.max_x - 1u));
++				py = (int)((ry * (panel_h - 1u)) / (osborn_dsx_state.max_y - 1u));
++				mask |= (1u << s);
++				if (!active[s] || last_x[s] != px || last_y[s] != py) {
++					if (!active[s] && event_logs < 24u) {
++						event_logs++;
++						printf("OSBORN TOUCH: slot %u down (%d,%d) raw=(%u,%u) obj=%u\n",
++						    s, px, py, rx, ry, obj);
++					}
++					st_events++;
++					sweet_hid_touch((int)s, 1, px, py);
++					active[s] = 1;
++					last_x[s] = px;
++					last_y[s] = py;
++				}
++			}
++			for (unsigned s = 0; s < OSBORN_DSX_MAX_FINGERS; s++) {
++				if (active[s] && !(mask & (1u << s))) {
++					if (event_logs < 24u) {
++						event_logs++;
++						printf("OSBORN TOUCH: slot %u up (%d,%d)\n",
++						    s, last_x[s], last_y[s]);
++					}
++					st_events++;
++					sweet_hid_touch((int)s, 0, last_x[s], last_y[s]);
++					active[s] = 0;
++				}
++			}
++			contacts = 0;
++			for (unsigned s = 0; s < OSBORN_DSX_MAX_FINGERS; s++) {
++				if (active[s]) {
++					contacts++;
++				}
++			}
++		}
++		if (mach_absolute_time() - st_start >= touch_abs_per_us * 10000000ull) {
++			if (st_events || st_err || st_quiet < 6u) {
++				printf("OSBORN TOUCH: 10s frames %u err %u avg %llu us max %llu us events %u contacts %u\n",
++				    st_frames, st_err,
++				    st_frames ? touch_abs_to_us(st_sum / st_frames) : 0ull,
++				    touch_abs_to_us(st_max), st_events, contacts);
++			}
++			st_quiet = st_events ? 0u : st_quiet + 1u;
++			st_frames = st_err = st_events = 0;
++			st_sum = st_max = 0;
++			st_start = mach_absolute_time();
++		}
++		delay(contacts ? 8000 : (int)(idle_ms * 1000u));
++	}
++}
++
++static void
++osborn_touch_start_thread(void)
++{
++	thread_t thread;
++	kern_return_t kr;
++
++	if (touch_thread_started) {
++		return;
++	}
++	kr = kernel_thread_start(osborn_dsx_thread, NULL, &thread);
++	if (kr != KERN_SUCCESS) {
++		printf("OSBORN TOUCH: poll thread failed %d\n", kr);
++		return;
++	}
++	touch_thread_started = 1;
++	thread_deallocate(thread);
++}
++
+ /*
+  * 0221: remote touch injection over the USB NCM link. The host sends a UDP
+  * datagram to 192.168.7.2:5141 with an ASCII command prefixed by "SWEET ":
+@@ -1505,6 +1838,10 @@ santoni_touch_probe(void)
+ 		return 0;
+ 	}
+ 	touch_probe_done = 1;
++	{
++		int osb = 0;
++		touch_osborn = (PE_parse_boot_argn("osborn", &osb, sizeof(osb)) && osb != 0);
++	}
+ 
+ 	south = ml_io_map_unmappable(WHYRED_TLMM_BASE + WHYRED_TLMM_SOUTH,
+ 	    0x10000, VM_WIMG_IO);
+@@ -1526,11 +1863,19 @@ santoni_touch_probe(void)
+ 	    "irq cfg %08x io %08x\n", (void *)south, (void *)north, rst_cfg,
+ 	    rst_io, irq_cfg, irq_io);
+ 
+-	pin_setup(&touch_sda, south, WHYRED_SDA);
+-	pin_setup(&touch_scl, south, WHYRED_SCL);
+-	printf("WHYRED TOUCH: sda%d ctl %08x scl%d ctl %08x; idle sda %d scl "
+-	    "%d\n", WHYRED_SDA, touch_sda.idle, WHYRED_SCL, touch_scl.idle,
+-	    pin_read(&touch_sda), pin_read(&touch_scl));
++	if (touch_osborn) {
++		pin_setup(&touch_sda, north, OSBORN_SDA);
++		pin_setup(&touch_scl, north, OSBORN_SCL);
++		printf("OSBORN TOUCH: sda%d ctl %08x scl%d ctl %08x; idle sda %d scl %d\n",
++		    OSBORN_SDA, touch_sda.idle, OSBORN_SCL, touch_scl.idle,
++		    pin_read(&touch_sda), pin_read(&touch_scl));
++	} else {
++		pin_setup(&touch_sda, south, WHYRED_SDA);
++		pin_setup(&touch_scl, south, WHYRED_SCL);
++		printf("WHYRED TOUCH: sda%d ctl %08x scl%d ctl %08x; idle sda %d "
++		    "scl %d\n", WHYRED_SDA, touch_sda.idle, WHYRED_SCL,
++		    touch_scl.idle, pin_read(&touch_sda), pin_read(&touch_scl));
++	}
+ 
+ 	pulsed = i2c_clear_bus();
+ 	if (pulsed) {
+@@ -1561,6 +1906,12 @@ santoni_touch_probe(void)
+ 			first_ack = (uint8_t)addr;
+ 		}
+ 		printf("WHYRED TOUCH: ack 0x%02x\n", addr);
++		if (touch_osborn) {
++			if (addr == OSBORN_DSX_ADDR) {
++				saw_rmi = 1;
++			}
++			continue;
++		}
+ 		if (addr != DSX_ADDR && nvt_addr == 0) {
+ 			nvt_addr = (uint8_t)addr;
+ 		}
+@@ -1621,7 +1972,10 @@ santoni_touch_probe(void)
+ 			}
+ 		}
+ 	}
+-	if (saw_rmi) {
++	if (touch_osborn && saw_rmi) {
++		touch_irq_setup(north);
++		osborn_dsx_identify(OSBORN_DSX_ADDR, &osborn_dsx_state);
++	} else if (saw_rmi) {
+ 		touch_irq_setup(north);
+ 		dsx_diag();
+ 		dsx_identify(&dsx);
+@@ -1665,7 +2019,11 @@ santoni_touch_probe(void)
+ 		printf("WHYRED TOUCH: holding the panel %u s\n", wait);
+ 		delay((int)(wait * 1000000u));
+ 	}
+-	if (nvt_ok && touch_s == 0) {
++	if (touch_osborn) {
++		if (osborn_dsx_state.found_f12 && touch_s == 0) {
++			osborn_touch_start_thread();
++		}
++	} else if (nvt_ok && touch_s == 0) {
+ 		santoni_touch_start_thread();
+ 	}
+ 	return acks ? 0 : ENXIO;
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 4864063..16dedf2 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -58,6 +58,9 @@ void sweet_keys_init(void);
+ #define KEYS_PON_SID     (KEYS_PON_PPID >> 8)
+ #define KEYS_GPIO_SID    (KEYS_GPIO_PPID >> 8)
+ #define KEYS_NAME        "PM660L GPIO7"
++#define OSBORN_TLMM_SOUTH_PA 0x03100000u
++#define OSBORN_VOLDN_GPIO    42u
++#define OSBORN_SMART_GPIO    44u
+ #else
+ /* topaz (SM6225, sm6125.dtsi spmi_bus; PM6125 USID 0): PON 0x800, Vol+ = GPIO5 */
+ #define KEYS_CORE_PA     0x01c40000u
+@@ -86,6 +89,41 @@ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+ static int keys_sleep_chan;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++static bool keys_osborn;
++static vm_offset_t keys_voldn_gpio, keys_smart_gpio;
++
++static inline uint32_t
++keys_tlmm_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++keys_tlmm_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static vm_offset_t
++keys_map_tlmm_gpio(uint32_t tile_pa, uint32_t pin)
++{
++	vm_offset_t base = ml_io_map(tile_pa + pin * 0x1000u, 0x1000u);
++	if (base != 0) {
++		uint32_t ctl = keys_tlmm_rd(base, 0x00u);
++		ctl &= ~(0xfu << 2);    /* mux 0: plain GPIO */
++		ctl &= ~3u;
++		ctl |= 3u;              /* internal pull-up */
++		ctl &= ~(1u << 9);      /* input (OE = 0) */
++		keys_tlmm_wr(base, 0x00u, ctl);
++	}
++	return base;
++}
++#endif
+ 
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+@@ -159,7 +197,7 @@ keys_wait(void)
+ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+-	int state[3] = {0, 0, 0};
++	int state[4] = {0, 0, 0, 0};
+ 	unsigned errors = 0;
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER) && defined(__aarch64__)
+ 	uint64_t combo_start = 0;
+@@ -167,19 +205,66 @@ keys_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+-		uint8_t pon = 0, gpio = 0;
++		uint8_t pon = 0;
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 		/*
+ 		 * 0741: Route lavender SPMI observer reads through sweet_spmi_lavender_read()
+ 		 * so keys, audio codec, and WLED4 backlight share lsp_lock and never clash.
+ 		 */
+-		bool pok = (sweet_spmi_lavender_read(KEYS_PON_SID, KEYS_PON_RT, &pon) == 0);
+-		bool gok = (keys_gpio_chan != 0) &&
+-		    (sweet_spmi_lavender_read(KEYS_GPIO_SID, KEYS_GPIO_RT, &gpio) == 0);
++		if (keys_osborn) {
++			bool pok = (sweet_spmi_lavender_read(KEYS_PON_SID, KEYS_PON_RT, &pon) == 0);
++			bool voldn_ok = (keys_voldn_gpio != 0);
++			bool smart_ok = (keys_smart_gpio != 0);
++			int voldn_down = voldn_ok &&
++			    ((keys_tlmm_rd(keys_voldn_gpio, 0x04u) & 1u) == 0u);
++			int smart_down = smart_ok &&
++			    ((keys_tlmm_rd(keys_smart_gpio, 0x04u) & 1u) == 0u);
++			int now[4] = { !!(pon & 1u), !!(pon & 2u), voldn_down, smart_down };
++			bool valid[4] = { pok, pok, voldn_ok, smart_ok };
++			if (!pok) {
++				if ((errors++ % 250u) == 0) {
++					printf("SWEET KEYS: osborn read error pon-ok=%d arb-status=%#x\n",
++					    pok, keys_last_status);
++				}
++			} else {
++				errors = 0;
++			}
++			for (int k = 0; k < 4; ++k) {
++				if (valid[k] && now[k] != state[k]) {
++					state[k] = now[k];
++					printf("SWEET KEYS: osborn key=%d down=%d pon=%#x voldn=%d smart=%d\n",
++					    k, state[k], pon, voldn_down, smart_down);
++					sweet_hid_key(k, state[k]);
++				}
++			}
++		} else {
++			uint8_t gpio = 0;
++			bool pok = (sweet_spmi_lavender_read(KEYS_PON_SID, KEYS_PON_RT, &pon) == 0);
++			bool gok = (keys_gpio_chan != 0) &&
++			    (sweet_spmi_lavender_read(KEYS_GPIO_SID, KEYS_GPIO_RT, &gpio) == 0);
++			/* key 0 power (KPDPWR), 1 volume-up (GPIO, active low), 2 volume-down (RESIN) */
++			int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
++			if (!pok || (keys_gpio_chan && !gok)) {
++				if ((errors++ % 250u) == 0) {
++					printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
++					    pok, gok, keys_last_status);
++				}
++			} else {
++				errors = 0;
++			}
++			for (int k = 0; k < 3; ++k) {
++				if ((k == 1 ? gok : pok) && now[k] != state[k]) {
++					state[k] = now[k];
++					printf("SWEET KEYS: key=%d down=%d pon=%#x gpio-rt=%#x\n",
++					    k, state[k], pon, gpio);
++					sweet_hid_key(k, state[k]);
++				}
++			}
++		}
+ #else
++		uint8_t gpio = 0;
+ 		bool pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
+ 		bool gok = keys_read(keys_gpio_chan, KEYS_GPIO_RT, &gpio);
+-#endif
+ 		/* key 0 power (KPDPWR), 1 volume-up (GPIO, active low), 2 volume-down (RESIN) */
+ 		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
+ 		if (!pok || (keys_gpio_chan && !gok)) {
+@@ -198,6 +283,7 @@ keys_thread(void *arg, wait_result_t result)
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER) && defined(__aarch64__)
+ 		/*
+ 		 * Broken-power-button support on lavender:
+@@ -276,8 +362,55 @@ sweet_keys_init(void)
+ 		return;
+ 	}
+ 	keys_pon_apid = keys_find_apid(KEYS_PON_PPID, count);
+-	keys_gpio_apid = keys_find_apid(KEYS_GPIO_PPID, count);
+ 	keys_pon_chan = keys_map_chan(keys_pon_apid);
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	{
++		int osb = 0;
++		keys_osborn = (PE_parse_boot_argn("osborn", &osb, sizeof(osb)) && osb != 0);
++	}
++	keys_voldn_gpio = 0;
++	keys_smart_gpio = 0;
++	if (keys_osborn) {
++		uint8_t pon = 0;
++		keys_gpio_apid = KEYS_NO_APID;
++		keys_gpio_chan = 0;
++		bool pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
++		keys_voldn_gpio = keys_map_tlmm_gpio(OSBORN_TLMM_SOUTH_PA, OSBORN_VOLDN_GPIO);
++		keys_smart_gpio = keys_map_tlmm_gpio(OSBORN_TLMM_SOUTH_PA, OSBORN_SMART_GPIO);
++		uint32_t voldn_io = keys_voldn_gpio ? keys_tlmm_rd(keys_voldn_gpio, 0x04u) : 0u;
++		uint32_t smart_io = keys_smart_gpio ? keys_tlmm_rd(keys_smart_gpio, 0x04u) : 0u;
++		printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u osborn (Power=KPDPWR, Vol+=RESIN, Vol-=TLMM42, Home=TLMM44) pon=%#x/%d voldn-io=%#x smart-io=%#x\n",
++		    keys_version, count, keys_pon_apid, pon, pok, voldn_io, smart_io);
++		if (!pok && keys_voldn_gpio == 0 && keys_smart_gpio == 0) {
++			printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
++		}
++	} else {
++		keys_gpio_apid = keys_find_apid(KEYS_GPIO_PPID, count);
++		keys_gpio_chan = keys_map_chan(keys_gpio_apid);
++		uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
++		bool pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
++		bool gok = keys_read(keys_gpio_chan, KEYS_GPIO_RT, &gpio);
++		bool mok = keys_read(keys_gpio_chan, KEYS_GPIO_MODE, &mode);
++		bool eok = keys_read(keys_gpio_chan, KEYS_GPIO_EN, &en);
++		bool sok = keys_read(keys_gpio_chan, KEYS_GPIO_SUBTYPE, &subtype);
++		printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio-apid=%u (%s) pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
++		    keys_version, count, keys_pon_apid, keys_gpio_apid, KEYS_NAME,
++		    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
++		/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
++		unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
++		    mode & 3u : (mode >> 4) & 7u;
++		if (!eok || !mok || !sok || !(en & 0x80u) || (dir != 0 && dir != 2)) {
++			printf("SWEET KEYS: %s not confirmed enabled as input; volume-up withheld, PMIC unchanged\n",
++			    KEYS_NAME);
++			keys_gpio_apid = KEYS_NO_APID;
++			keys_gpio_chan = 0;
++		}
++		if (!pok && !gok) {
++			printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
++		}
++	}
++#else
++	keys_gpio_apid = keys_find_apid(KEYS_GPIO_PPID, count);
+ 	keys_gpio_chan = keys_map_chan(keys_gpio_apid);
+ 	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+ 	bool pok = keys_read(keys_pon_chan, KEYS_PON_RT, &pon);
+@@ -300,6 +433,7 @@ sweet_keys_init(void)
+ 	if (!pok && !gok) {
+ 		printf("SWEET KEYS: no readable keys; polling retained for recovery\n");
+ 	}
++#endif
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
