@@ -6,11 +6,13 @@ set -euo pipefail
 
 BOARD="${BOARD:-whyred}"
 case "$BOARD" in
-	whyred|WHYRED)   BOARD_LC=whyred;  BOARD_DEFINE=-DBOARD_WHYRED ;;
+	whyred|WHYRED)     BOARD_LC=whyred;   BOARD_DEFINE=-DBOARD_WHYRED ;;
 	lavender|LAVENDER) BOARD_LC=lavender; BOARD_DEFINE=-DBOARD_LAVENDER ;;
-	*) echo "error: BOARD must be whyred or lavender (got '$BOARD')" >&2; exit 2 ;;
+	osborn|OSBORN)     BOARD_LC=osborn;   BOARD_DEFINE=-DBOARD_OSBORN ;;
+	*) echo "error: BOARD must be whyred, lavender, or osborn (got '$BOARD')" >&2; exit 2 ;;
 esac
 
+PYTHON="${PYTHON:-python3}"
 PAYLOAD="${1:-}"
 if [ -z "$PAYLOAD" ]; then
 	if [ -f "$(dirname "$0")/../xnu/out/kernel.development.$BOARD_LC" ]; then
@@ -19,12 +21,12 @@ if [ -z "$PAYLOAD" ]; then
 		PAYLOAD="$(dirname "$0")/../xnu/out/kernel.development.santoni"
 	fi
 fi
-[ -n "$PAYLOAD" ] && [ -f "$PAYLOAD" ] && PAYLOAD="$(realpath "$PAYLOAD")"
+[ -n "$PAYLOAD" ] && [ -f "$PAYLOAD" ] && PAYLOAD="$("$PYTHON" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PAYLOAD")"
 # Resolve IMAGE_GZ before the cd below: callers pass it relative to the repo
 # root ("shim/out/Image.z.gz"), and after `cd shim` that path points at
 # shim/shim/out/... - the file is silently missed and the build packs a gzip
 # Image instead of the pre-compressed one.
-[ -n "${IMAGE_GZ:-}" ] && [ -f "$IMAGE_GZ" ] && IMAGE_GZ="$(realpath "$IMAGE_GZ")"
+[ -n "${IMAGE_GZ:-}" ] && [ -f "$IMAGE_GZ" ] && IMAGE_GZ="$("$PYTHON" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$IMAGE_GZ")"
 
 cd "$(dirname "$0")"
 
@@ -43,12 +45,12 @@ mkdir -p out
 # DTB whose qcom,msm-id/board-id the ABL does not accept, only shows up as
 # "Failed to load/authenticate boot image" in the bootloader.
 if [ -n "$PAYLOAD" ] && [ -f "$PAYLOAD" ]; then
-	python3 ../tools/check_payload.py --board "$BOARD_LC" --kernel "$PAYLOAD"
+	"$PYTHON" ../tools/check_payload.py --board "$BOARD_LC" --kernel "$PAYLOAD"
 else
 	echo "warning: no kernel payload; the boot image will contain only the shim" >&2
 fi
 if [ -f "../resources/${BOARD_LC}_dtb.bin" ]; then
-	python3 ../tools/check_payload.py --board "$BOARD_LC" --dtb "../resources/${BOARD_LC}_dtb.bin"
+	"$PYTHON" ../tools/check_payload.py --board "$BOARD_LC" --dtb "../resources/${BOARD_LC}_dtb.bin"
 else
 	echo "warning: resources/${BOARD_LC}_dtb.bin is missing; the stock ABL may reject the image" >&2
 	echo "         extract it with: python3 tools/extract_appended_dtb.py <boot.img> --board $BOARD_LC" >&2
@@ -67,12 +69,12 @@ $LD -T shim.ld --build-id=none -N \
 $OBJCOPY -O binary out/shim.elf out/Image
 
 size=$((16#$($NM out/shim.elf | awk '$3=="_end"{print $1}')))
-truncate -s "$size" out/Image
+"$PYTHON" -c 'import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))' out/Image "$size"
 
 # Build static Mach-O PID 1 init test program
 echo "Building static Mach-O PID 1 init..."
 $CC -target arm64-apple-ios16.0 -c ../tools/santoni-init.S -o out/$BOARD_LC-init.o
-python3 ../tools/mkinit.py out/$BOARD_LC-init.o out/init.macho
+"$PYTHON" ../tools/mkinit.py out/$BOARD_LC-init.o out/init.macho
 
 # Ramdisk / Payload packaging
 RAMDISK="out/ramdisk.bin"
@@ -109,7 +111,7 @@ fi
 # not lost. Unset keeps the console on the panel.
 PANEL_NOCONSOLE="${PANEL_NOCONSOLE:-0}"
 [ "$PANEL_NOCONSOLE" = 1 ] && DISPLAY_ARGS="$DISPLAY_ARGS sweetfb_noconsole=1"
-SERIAL_NUM=$([ "$BOARD_LC" = "lavender" ] && echo 1 || echo 3)
+SERIAL_NUM=$([ "$BOARD_LC" = "whyred" ] && echo 3 || echo 1)
 BATTERY_ARG=$([ "$BOARD_LC" = "lavender" ] && echo "${SWEETBATTERY:-1}" || echo 0)
 CMDLINE="debug=0x14e serial=$SERIAL_NUM${DISPLAY_ARGS:+ $DISPLAY_ARGS} ${KPRINTF_SPAM}sweetfb_native=1 sweetcpufreq=0 sweetbattery=$BATTERY_ARG rd=$ROOTDEV -v keepsyms=1 $BOARD_LC $EXTRA_CMDLINE"
 
@@ -117,33 +119,33 @@ CMDLINE="debug=0x14e serial=$SERIAL_NUM${DISPLAY_ARGS:+ $DISPLAY_ARGS} ${KPRINTF
 if command -v cpio >/dev/null 2>&1; then
 	(cd out && rm -rf rd && mkdir rd && cd rd && find . | cpio -o -H newc --quiet | gzip -9 > ../ramdisk.bin)
 else
-	python3 -c 'import gzip; h=b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0"; open("out/ramdisk.bin","wb").write(gzip.compress(h + b"\0"*(512-len(h)), compresslevel=9))'
+	"$PYTHON" -c 'import gzip; h=b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0"; open("out/ramdisk.bin","wb").write(gzip.compress(h + b"\0"*(512-len(h)), compresslevel=9))'
 fi
 RAMDISK="out/ramdisk.bin"
 
 if [ -n "$PAYLOAD" ]; then
-	magic=$(python3 -c "import sys; f=open(sys.argv[1],'rb'); b=f.read(4); print(b.hex())" "$PAYLOAD" 2>/dev/null || true)
+	magic=$("$PYTHON" -c "import sys; f=open(sys.argv[1],'rb'); b=f.read(4); print(b.hex())" "$PAYLOAD" 2>/dev/null || true)
 	if [ "$magic" = "cffaedfe" ] || [ "$magic" = "feedfacf" ]; then
 		echo "Detected raw Mach-O kernel ($PAYLOAD). Generating ADT and packing with mkpayload.py..."
 		# --native: the canvas advertised to iOS must be the panel we
 		# actually scan out. Without it mkadt.py publishes the iPhone X
 		# canvas (1125x2436), backboardd then creates 1125x2436 surfaces,
 		# and the 1080x2160 panel stays black while SpringBoard "runs".
-		python3 ../tools/mkadt.py out/$BOARD_LC.adt --board "$BOARD_LC" --native
-		python3 ../tools/mkpayload.py "$PAYLOAD" out/$BOARD_LC.adt out/payload.bin --cmdline "$CMDLINE" --ramdisk out/init.macho
+		"$PYTHON" ../tools/mkadt.py out/$BOARD_LC.adt --board "$BOARD_LC" --native
+		"$PYTHON" ../tools/mkpayload.py "$PAYLOAD" out/$BOARD_LC.adt out/payload.bin --cmdline "$CMDLINE" --ramdisk out/init.macho
 	fi
 fi
 
 # Append payload to Image after _end (allows ABL to load payload regardless of ramdisk handling)
 if [ -n "$PAYLOAD" ] && [ -f "out/payload.bin" ]; then
 	align_size=$(( (size + 0xfff) & ~0xfff ))
-	truncate -s "$align_size" out/Image
+	"$PYTHON" -c 'import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))' out/Image "$align_size"
 	cat out/payload.bin >> out/Image
-	python3 -c 'import os,struct,sys; f=open(sys.argv[1],"r+b"); f.seek(16); f.write(struct.pack("<Q", os.path.getsize(sys.argv[1])))' out/Image
+	"$PYTHON" -c 'import os,struct,sys; f=open(sys.argv[1],"r+b"); f.seek(16); f.write(struct.pack("<Q", os.path.getsize(sys.argv[1])))' out/Image
 	# The shim reads this line from the payload, not from the boot.img header:
 	# print it so a build that silently boots the ramdisk probe cannot pass as
 	# an iOS-root build.
-	python3 ../tools/payload_cmdline.py --payload out/payload.bin
+	"$PYTHON" ../tools/payload_cmdline.py --payload out/payload.bin
 fi
 
 # Package as Image.gz-dtb (standard SDM660 kernel format for Qualcomm ABL)
@@ -168,16 +170,20 @@ else
 	RD_ARG="--ramdisk $RAMDISK"
 fi
 
-python3 ../tools/mkbootimg.py \
+RAMDISK_OFFSET=$([ "$BOARD_LC" = "osborn" ] && echo 0x01000000 || echo 0x02000000)
+OS_VERSION=$([ "$BOARD_LC" = "osborn" ] && echo 0x10040129 || echo 0)
+
+"$PYTHON" ../tools/mkbootimg.py \
 	--kernel out/Image.gz \
 	$RD_ARG \
 	--output out/shim-boot.img \
 	--base 0x00000000 \
 	--kernel_offset 0x00008000 \
-	--ramdisk_offset 0x02000000 \
+	--ramdisk_offset "$RAMDISK_OFFSET" \
 	--tags_offset 0x00000100 \
 	--pagesize 4096 \
 	--header_version 0 \
+	--os_version "$OS_VERSION" \
 	--cmdline "$CMDLINE"
 
 # Hand-over check. whyred's ABL refuses a single download over 6 MiB, and the
@@ -186,14 +192,20 @@ python3 ../tools/mkbootimg.py \
 # handed over as an "iOS root" image that booted the ramdisk probe because the
 # payload still said rd=md0.
 img_size=$(wc -c < out/shim-boot.img)
-MAX_SIZE=$([ "$BOARD_LC" = "lavender" ] && echo 7340032 || echo 6291456)
+case "$BOARD_LC" in
+	lavender) MAX_SIZE=7340032 ;;
+	osborn)   MAX_SIZE=33554432 ;;
+	*)        MAX_SIZE=6291456 ;;
+esac
 if [ "$img_size" -gt "$MAX_SIZE" ]; then
 	echo "error: out/shim-boot.img is $img_size bytes; $BOARD_LC's ABL limit is $MAX_SIZE" >&2
 	exit 1
 fi
-python3 ../tools/payload_cmdline.py --image out/shim-boot.img \
-	--require "rd=$ROOTDEV"
-python3 -c 'import hashlib,sys; d=open(sys.argv[1],"rb").read(); print("%s  %d bytes  sha256 %s" % (sys.argv[1], len(d), hashlib.sha256(d).hexdigest()))' out/shim-boot.img
+if [ -f "out/payload.bin" ]; then
+	"$PYTHON" ../tools/payload_cmdline.py --image out/shim-boot.img \
+		--require "rd=$ROOTDEV"
+fi
+"$PYTHON" -c 'import hashlib,sys; d=open(sys.argv[1],"rb").read(); print("%s  %d bytes  sha256 %s" % (sys.argv[1], len(d), hashlib.sha256(d).hexdigest()))' out/shim-boot.img
 
 # Host render of the console layout
 $HOST_CC -O2 -Wall -I. $BOARD_DEFINE -o out/host_test console.c host_test.c && ./out/host_test

@@ -14,7 +14,7 @@
  */
 #include <stdint.h>
 #include "mmu.h"
-#ifdef BOARD_LAVENDER
+#if defined(BOARD_LAVENDER) || defined(BOARD_OSBORN)
 #include "lavender_granule.h"
 #endif
 
@@ -78,7 +78,7 @@ static void zero_table(uint64_t *t)
 
 int mmu_enable(struct mmu_info *info)
 {
-#ifdef BOARD_LAVENDER
+#if defined(BOARD_LAVENDER) || defined(BOARD_OSBORN)
 	/* Defense in depth: never program the 16 KiB regime on an unsupported CPU. */
 	if (!lavender_tgran16_supported(rsr("id_aa64mmfr0_el1")))
 		return -3;

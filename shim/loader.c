@@ -11,7 +11,7 @@
 #include "console.h"
 #include "fdt.h"
 #include "loader.h"
-#ifdef BOARD_LAVENDER
+#if defined(BOARD_LAVENDER) || defined(BOARD_OSBORN)
 #include "lavender_granule.h"
 #endif
 
@@ -152,8 +152,8 @@ const char *loader_boot(uintptr_t dtb)
 {
 	uint64_t rd_start, rd_end;
 
-#ifdef BOARD_LAVENDER
-	/* LIOS hardening: XNU's Lavender page-table regime requires 16 KiB
+#if defined(BOARD_LAVENDER) || defined(BOARD_OSBORN)
+	/* LIOS hardening: XNU's Lavender/osborn page-table regime requires 16 KiB
 	 * translation granules. Fail closed before parsing/copying a payload. */
 	uint64_t mmfr0, platform_mpidr;
 	__asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
@@ -231,6 +231,12 @@ const char *loader_boot(uintptr_t dtb)
 #ifdef BOARD_LAVENDER
 	if (p->phys_base < 0x84000000UL && top_chk > 0x84000000UL)
 		return "kernel data crosses Qualcomm reserved hole";
+#endif
+#ifdef BOARD_OSBORN
+	if (p->phys_base < 0x80000000UL)
+		return "kernel phys_base below osborn RAM";
+	if (p->phys_base < 0xAC200000UL && top_chk > 0x85600000UL)
+		return "kernel data overlaps osborn reserved memory";
 #endif
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {

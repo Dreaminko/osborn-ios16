@@ -1,162 +1,145 @@
-# iOS 16 on the Redmi Note 7 (lavender)
+# iOS 16 on the Smartisan Nut Pro 2 (`osborn` / 坚果 Pro 2)
 
-A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iPhone X (D22AP) iOS 16.7.16 userland** to the **Xiaomi Redmi Note 7 / 7S** (`lavender`, Qualcomm SDM660 / Snapdragon 660).
+A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iPhone X (D22AP) iOS 16.7.16 (`20H392`) userland** to the **Smartisan Nut Pro 2** (`osborn` / `OS105`, Qualcomm SDM660 / Snapdragon 660), built on top of the `lavender-ios16` SDM660 bring-up tree.
 
-> **Status (2026-12-03, patch `0729`):** Boots to the iOS 16.7.16 lock screen, home screen, and apps with **Adreno 512 GPU acceleration** (`LavenderGPU` + Mesa Freedreno `FD512` via `sweetgl.dylib`), **SDM660 MDP5 hardware double-buffered scanout** at 60 Hz, **WCN3990 Wi-Fi** (`en0` / `Apple80211` bridge + RAM-cached TFTP firmware), **hardware QUP I2C touch**, physical buttons, **USB CDC-NCM networking** (ping, SSH, live UDP kernel log), and **50 MHz 8-bit ADMA2 eMMC**. This is an active research bring-up, not yet a daily driver (Bluetooth, audio, camera, and remaining stability/storage edge cases are in progress). No Apple binaries are distributed in this repository.
-
-This repository tracks the full `lavender` kernel patch series (`0001`–`0729`), CI build/packaging pipeline, and hardware bring-up.
+> **Status (`osborn` Phase 3 complete):** Boots from an AVB 1.0 self-signed `recovery` shim into XNU 8796 (`[0xB0000000, 0x100000000)` 1.25 GiB contiguous RAM window) and reaches the **`1080×2160` iOS 16.7.16 `SpringBoard` lock screen** with **4× Cortex-A73 Gold CPUs**, **SDCC v5 ADMA2 eMMC** (`~38 MB/s` sustained reads), **USB CDC-NCM networking** (`192.168.7.2`, ping + live UDP 5140 kernel log), and software `AppleCLCD` display composition. **Next:** Phase 4 (QUP4 `synaptics_dsx@4b` touch + remapped physical buttons), Phase 5 (Adreno 512 GPU + MDP5 60 Hz scanout), and Phase 6 (WCN3990 Wi-Fi). This is an active research bring-up, not a daily driver. No Apple binaries are distributed in this repository.
 
 ---
 
-## What works
+## What works on `osborn`
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| XNU kernel boot | **Works** | `xnu-8796`, `kernel.development.lavender`, Mach-O arm64 |
-| CPU bring-up | **Works** | 4× Cortex-A73 Gold (`cpus=4`, 16 KiB pages, `sweetcpul=58`); Silver A53 cores parked (no 16 KiB page support) |
-| GICv3 / timers | **Works** | GIC `0x17a00000` / `0x17b00000`, virtual and physical 19.2 MHz timers |
-| eMMC (SDCC v5) | **Works** | 50 MHz 8-bit ADMA2 reads (`sweetemmc_mode=2`, patches `0232`, `0233`, `0721`), PIO writes with CMD13 wait (`0192`), HFSX root (`rd=emmcroot0`) |
-| Adreno 512 GPU (`LavenderGPU`) | **Works (active bring-up)** | Patches `0720`–`0728`: async GPU ring, 192 MiB early contiguous GPU pool, `lavgpu=30 lavgpuclk=160`, Mesa Freedreno `FD512` (`sweetgl.dylib`), `w30r` surface support |
-| Display / MDP5 scanout | **Works** | `AppleCLCD` 1080×2340 portrait, stride 4320, SDM660 MDP5 hardware double-buffered flips via `CTL0` (`0727`–`0729`) with `CTL_FLUSH` vsync sync, partial-rect back-buffer seeding, and scatter-gather GPU dcache flush (`sweetfb_hz=60`) |
-| iOS 16.7.16 UI | **Works** | `launchd`, `backboardd`, `SpringBoard`, lock screen, home screen, Settings, Control Center, and stock apps |
-| Touch | **Works** | Novatek NT36672A on hardware QUP1 I2C (`sweetouchi2c=1 sweetouchwait=0`, `0600`+ / `0234` 1080×2340 geometry) |
-| Physical buttons | **Works** | Power / Volume Up / Volume Down via SDM660 SPMI arbiter v3 (`0201`) |
-| USB networking | **Works** | DWC3 + QUSB2 PHY (`0200`, `0210`–`0213`), CDC-NCM (`192.168.7.2`), root SSH (Dropbear, [`docs/SSH.md`](docs/SSH.md)), live UDP 5140 kernel log |
-| Wi-Fi (WCN3990) | **In progress (`en0` attached)** | Patches `0722`–`0729`: SDM660 MSS/MODEM PIL auth (`sweetmodem=3`), RPM-SMD v0, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WLFW + SNOC CE/WMI/HTT stack, early-attached `en0` + `IO80211Controller`/`Apple80211` bridge (`sweetwlan=4`) |
-| Battery gauge | **Partial** | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`), with periodic static fallback under SPMI contention |
-| RTC | **Partial** | PM660 RTC read (`0220`, removes the 30 s `IORTC` boot stall); CI stamps `sweetrtc=$(date +%s)` |
-| Persistent kernel log | **Works** | 4 MiB `SANTONILOG1` ring on the `SYSTEM` partition (`sweetlog=1`) |
-| Code signing bring-up | **Works** | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1`, built-in AMFI/AKS stubs + wrap/unwrap (`0725`) |
+| Bare-metal Shim & AVB 1.0 | **Works** | `BOARD=osborn` shim (`resources/osborn_dtb.bin`, `qcom,board-id=<0x1000b 0x0>`) self-signed with `tools/sign_avb1.py` (`BootSignature` DER ASN.1), booted from `recovery` (`Power + Vol Down`) |
+| XNU kernel boot | **Works** | `xnu-8796` (`kernel.development.lavender`), Mach-O arm64, `PHYS_BASE=0xB0000000` / `MEM_SIZE=0x50000000` (1.25 GiB contiguous below 4 GiB, avoiding `ramoops_mem@ac000000`) |
+| CPU bring-up | **Works** | 4× Cortex-A73 Gold (`0x100..0x103`, 16 KiB pages, `TGran16=1`, `cpus=4`); 4× Cortex-A53 Silver (`0x0..0x3`, `TGran16=0`) parked via PSCI |
+| GICv3 / timers | **Works** | GIC `0x17a00000` / `0x17b00000` (`GICD=0x12`, `GICR=0x17B80000`), 19.2 MHz architected timer (`0x17920000`) |
+| eMMC (SDCC v5) | **Works** | Samsung `DH6DMB` 64 GB eMMC 5.1 (`0x0c0c4000`, SPI 110); `sweetemmc_mode=2` ADMA2 sustained `38,238 KiB/s` reads, HFSX root on `userdata` (`rd=emmcroot0`, `46.93 GiB` partition) |
+| Display (ABL splash / SW) | **Works** | BOE TD4310 `1080×2160` portrait panel, stride `4320`, `a8r8g8b8`, continuous splash at `0x9d400000` (`lavgpu=0 sweetfb_mdp=0` in Phase 3) |
+| iOS 16.7.16 UI | **Works** | Completed first-boot `DataMigration` and reached `SpringBoard` `1080×2160` lock screen (`SWEET FB: swap 10..17`) |
+| USB networking | **Works** | DWC3 (`0x0a800000`) + QUSB2 PHY (`0x0c012000`), CDC-NCM (`192.168.7.2`, 1–2 ms ping), live UDP 5140 kernel log (`sweetusb=3`, `sweetusbhold=1` verified past 180 s) |
+| Code signing bring-up | **Works** | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1`, built-in AMFI/AKS stubs |
 
 ---
 
-## What does not work yet
+## What does not work yet (Next Phases)
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Wi-Fi end-to-end stability | **In progress** | Early `en0` attach (`0729`) un-greys Settings → Wi-Fi and Control Center; end-to-end AP scan, WPA2-PSK join, DHCP, and SSR-free stability are under active testing |
-| Storage / VM pressure (`dyld`) | **Investigating** | Under heavy memory/I/O pressure, ADMA2 page-in contention can occasionally trigger `dyld` zero-read aborts; instrumentation and hardening are next |
-| GPU / compositor polish | **Partial** | 192 MiB contiguous GPU pool (`0728`) and MDP5 sync/seeding/dcache fixes (`0729`) resolve major OOM and tearing/ghosting bugs; edge-case memory pressure on 3 GB RAM units still needs tuning |
-| Audio | **Missing** | Uses PM660L analog codec + LPASS/SoundWire + ADSP (not WCD9335). Patch `0500` is a read-only platform probe (`lavaud=1`); see [`docs/AUDIO.md`](docs/AUDIO.md) |
-| Bluetooth | **Missing** | No SLIMbus Bluetooth transport; `bluetoothd` respawns without hardware |
-| Camera | **Missing** | Camera stack and sensors are not implemented |
-| Home screen widgets & Metal wallpapers | **Partial** | Basic Color wallpaper previews work; Metal-heavy wallpapers (Astronomy) and WidgetKit timelines remain limited |
-| `preboot` / data volume | **Partial** | `libignition` continues unsealed; `/private/var` lives on the root HFSX partition |
+| Touch (Phase 4) | **Pending** | Synaptics DSX (`synaptics,dsx-i2c`) at `0x4b` on BLSP1 **QUP4** (`0x0c178000`, SPI 98), IRQ GPIO 67, reset GPIO 66 (panel incell reset GPIO 53), `1080×2160` (`x-flip`/`y-flip`). Currently booted with `sweetouchi2c=0` |
+| Physical buttons (Phase 4) | **Pending** | `osborn` differs from `lavender`: Power = PM660 PON `kpdpwr`, **Vol+ = PM660 PON `resin`**, **Vol- = TLMM GPIO 42** (active-low), Smart Key = TLMM GPIO 44. Currently booted with `sweetkeys=0` |
+| Adreno 512 GPU & MDP5 60 Hz (Phase 5) | **Pending** | `a512_zap.{b00,b01,b02,elf,mdt}` and `a530_{pfp,pm4}.fw` captured locally; `LavenderGPU` + MDP5 `CTL0` double-buffered 60 Hz scanout not yet enabled on `osborn` |
+| Wi-Fi (WCN3990, Phase 6) | **Pending** | `wlanmdsp.mbn`, `bdwlan.*`, and `Data.msc` captured locally from `modem`; WCN3990 + SDM660 MSS PIL bring-up pending after Phases 4–5 |
+| Audio | **Missing** | Uses `max98927@3a` on QUP2 (`0x0c176000`, reset GPIO 43) + PM660L analog codec (`0xf000`) |
+| Bluetooth / Camera | **Missing** | WCN3990 BT UART and camera stack not brought up |
+| RTC / `configd` `ue0` persistence | **Partial** | `rtc0` resets if power is disconnected (`sweetrtcoff=` needs re-measuring if battery disconnected); `sweet-ssh.py` static `ue0` config not yet applied to keep `192.168.7.2` ARP alive after `SpringBoard` |
 
 ---
 
-## Performance & Graphics
+## `osborn` Bring-up Milestones
 
-Rendering moved off CoreAnimation's CPU software path (`CA::OGL::SW`) onto the **Adreno 512 GPU** (`LavenderGPU` kernel driver + Mesa Freedreno `FD512` userspace library `sweetgl.dylib`) paired with **SDM660 MDP5 hardware double-buffered scanout**:
+- **Phase 3 — eMMC ADMA2 + HFSX Root & `SpringBoard` Lock Screen.** Flashed `22208 MiB` iOS 16.7.16 (`20H392`) HFSX rootfs (CI Run `49598437042`) to `userdata` (`mmcblk0p49`) and booted `osborn-phase3-sw-mode2-signed.img` (`sweetemmc_mode=2`, `lavgpu=0`, `sweetfb_mdp=0`). Completed `DataMigration`, sustained `38,238 KiB/s` ADMA2 reads, and rendered the `1080×2160` `SpringBoard` lock screen (`SWEET FB: swap 10..17` at `t=1175..1200s`).
+- **Phase 2 — XNU 8796 + USB CDC-NCM.** Booted `osborn-phase2-xnu-signed.img` read-only (`sweetusbhold=1 sweetusb=3 cpus=4`) with the `[0xB0000000, 0x100000000)` (`1.25 GiB`) physical memory window. Enumerated USB CDC-NCM (`192.168.7.2`, 1–2 ms ping), captured UDP 5140 live logs, and held stable past 180 s (`rx 484 tx 54`).
+- **Phase 1 — Bare-metal Shim & Display.** Added `BOARD_OSBORN` (`1080×2160`, `[0x80000000, ...)` guard, `resources/osborn_dtb.bin`, `tools/sign_avb1.py`). Booted from `recovery`, woke Gold core `0x100` (`TGran16=1`) from Silver `0x51AF8014`, initialized GICv3 (`0x17B80000`), and displayed the centered Apple logo at `0x9d400000`.
+- **Phase 0 — Hardware Capture & Baseline CI.** Captured live `/sys/firmware/fdt`, GPT, `dmesg`, firmware blobs (`a512_zap.*`, `wlanmdsp.mbn`, `bdwlan.*`), and partition backups (`boot`, `recovery`, `abl`, `modemst1/2`, `fsg`, `persist`, `vbmeta`) in `local-dump/`. Documented in [`docs/HARDWARE-OSBORN.md`](docs/HARDWARE-OSBORN.md).
 
-| Metric | Current State | How |
+---
+
+## Hardware (`osborn` vs `lavender` Baseline)
+
+| | Smartisan Nut Pro 2 (`osborn` / `OS105`) | Redmi Note 7 (`lavender` baseline) |
 | --- | --- | --- |
-| GPU pipeline | **Adreno 512 (`FD512`)** | Async GPU ring, 192 MiB early contiguous GPU pool (`0720`–`0728`), `lavgpu=30 lavgpuclk=160` |
-| Panel scanout | **60 Hz hardware double-buffered** | SDM660 MDP5 SSPP + `CTL0` `CTL_FLUSH` sync (`0727`–`0729`), `sweetfb_hz=60` |
-| eMMC reads | **~16+ MB/s** (was ~465 KB/s PIO) | SDCC v5 50 MHz 8-bit ADMA2 (`0233`, `0721`, `sweetemmc_mode=2`) |
-| Touch | **Hardware QUP1 I2C** | Native `LavenderQUPI2C` (`sweetouchi2c=1 sweetouchwait=0`) |
-| Boot to lock screen | **~2 min** (was ~23 min) | ADMA2 reads + PM660 RTC stall removal (`0220`, `0233`) |
+| SoC & IDs | Qualcomm SDM660 QRD (`msm-id=0x13d`, `board-id=0x1000b`) | SDM660 MTP (`msm-id=0x13d`, `board-id=0x20008`) |
+| CPU | 4× Cortex-A73 Gold (`TGran16=1`, active) + 4× A53 Silver (parked) | Same |
+| RAM & XNU Map | 4 GB starting at **`0x80000000`**; XNU uses **`[0xB0000000, 0x100000000)`** (1.25 GiB, above `ramoops_mem@ac000000`) | Base `0x40000000` |
+| Flash | 64 GB Samsung `DH6DMB` eMMC 5.1 (`0x0c0c4000`, SPI 110); `userdata` `46.93 GiB` | 32/64 GB eMMC 5.1 |
+| Display | BOE TD4310 **1080×2160**, stride `4320`, `0x9d400000`, MDP5 `0x0c901000` | 1080×2340, stride `4320` |
+| Touch | **Synaptics DSX** (`synaptics,dsx-i2c`) at **`0x4b`** on **QUP4** (`0x0c178000`, SPI 98), GPIO 67/66 | Novatek NT36672A at `0x62` on QUP1 |
+| Physical Buttons | Power (`kpdpwr`), **Vol+ (`resin`)**, **Vol- (TLMM GPIO 42)**, Smart Key (GPIO 44) | Power (`kpdpwr`), Vol- (`resin`), Vol+ (PM660L GPIO 7) |
+| Bootloader | Qualcomm UEFI ABL requiring **AVB 1.0 `BootSignature`**; **Power+Vol Up = Fastboot**, **Power+Vol Down = Recovery** | Unlocked Xiaomi ABL; Power+Vol Up = Recovery |
 
----
-
-## Milestones
-
-- **2026-12-03 — Early Wi-Fi `en0` attach + MDP5 visual glitch fixes (`0729`).** Attached `en0` + `IO80211Controller`/`lavender_sta` before `wifid` boots so Settings → Wi-Fi is active and Control Center toggles stay responsive; enabled `sweetwlan=4` + `sweetmodem=3` by default in `xnu.yml`. Added MDP5 `CTL_FLUSH` vsync wait before writing `backBuffer()`, front-buffer seeding on partial-rect swaps, and scatter-gather physical segment dcache invalidation for non-contiguous GPU surfaces.
-- **2026-12-03 — RAM-cached Wi-Fi TFTP, MDP5 GPU sync & 192 MiB GPU pool (`0728`).** Pre-read `WLANMDSP.MBN` into RAM once on TFTP RRQ to eliminate the 15 s modem `elf_loader` SSR timeout, added GPU idle + dcache flush in `directPresent()`, fixed the `fSurface` alternating-frame skip, and raised the early contiguous GPU pool to 192 MiB.
-- **2026-12-02 — SDM660 MDP5 hardware double-buffered scanout & WCN3990 Wi-Fi stack (`0725`–`0727`).** Probed and locked onto ABL's live SDM660 MDP5 SSPP pipe for hardware double-buffered flips via `CTL0` (`0727`), and landed the WCN3990 SNOC radio stack + `en0`/`Apple80211` bridge + AKS wrap/unwrap + `w30r` surfaces (`0725`).
-- **2026-11-30 — Adreno 512 GPU pipeline & MSS/GLINK/QRTR modem bring-up (`0720`–`0724`).** Landed async GPU ring, early contiguous GPU pool, eMMC HS200/mode 2 ladder, SDM660 F1+F2 modem PIL auth, RPM-SMD v0, GLINK/QRTR, and WLFW bring-up.
-- **2026-11-21 — ADMA2 eMMC reads, touch geometry & SpringBoard home screen (`0232`–`0235`).** Moved SDCC v5 reads to ADMA2 (~23 min → ~2 min boot), fixed `SweetHID` 1080×2340 panel geometry, and brought up SpringBoard and Settings.
-- **2026-11-20 — USB CDC-NCM networking, buttons & PM660 RTC (`0200`–`0220`).** Ported DWC3/QUSB2 PHY and SPMI buttons to SDM660, added CDC-NCM networking + UDP console streaming, and removed the 30 s `IORTC` boot stall.
-- **2026-11-19 — First XNU boot, eMMC writes & lock screen (`0142`–`0192`).** Brought up 4× Cortex-A73 Gold cores, fixed SDCC v5 PIO writes with CMD13 wait (`0192`), and reached the iOS 16.7.16 lock screen.
-
----
-
-## Hardware
-
-| | Redmi Note 7 / 7S (`lavender`) |
-| --- | --- |
-| SoC | Qualcomm SDM660 / Snapdragon 660 |
-| CPU | 4× Cortex-A73 Gold + 4× Cortex-A53 Silver (16 KiB pages on Gold only; Silver parked) |
-| RAM / storage | 3 GB or 4 GB RAM / 32 GB or 64 GB eMMC 5.1 |
-| eMMC controller | Qualcomm SDCC v5 at `0x0c0c4000`, GIC SPI 110 |
-| Display | 1080×2340, stride 4320, SDM660 MDSS/MDP5 (`0x0c901000`), ABL framebuffer `0x9d400000` |
-| GPU | Qualcomm Adreno 512 (`LavenderGPU` + `sweetgl.dylib` / Mesa Freedreno `FD512`) |
-| Wi-Fi | Qualcomm WCN3990 (SNOC) + SDM660 MSS/QDSP6 modem |
-| Touch | Novatek NT36672A (QUP1 I2C, `0x62`); Synaptics is the alternative panel |
-| PMIC | PM660 / PM660L |
-| Bootloader | Unlocked Xiaomi ABL (`fastboot boot` is stubbed on stock ABL) |
-
-See [`docs/HARDWARE.md`](docs/HARDWARE.md) for the full hardware map and constraints.
+See [`docs/HARDWARE-OSBORN.md`](docs/HARDWARE-OSBORN.md) for the complete `osborn` FDT, memory-map, GPIO, and GPT reference.
 
 ---
 
 ## How it boots
 
 ```
-Xiaomi ABL
-  -> boot/recovery shim (iosboot.img)
-  -> XNU 8796 kernel + ADT + boot arguments
-  -> HFSX root from userdata (rd=emmcroot0)
-  -> launchd -> mount-phase-1/2 -> backboardd (LavenderGPU + sweetgl) -> SpringBoard
-  -> iOS 16.7.16 lock screen & home screen
+Smartisan UEFI ABL (AVB 1.0 BootSignature verified)
+  -> recovery partition: AVB 1.0 signed osborn shim (Power + Volume Down)
+  -> XNU 8796 kernel + osborn ADT (PHYS_BASE=0xB0000000, 1.25 GiB) + boot args
+  -> HFSX root from userdata (mmcblk0p49, rd=emmcroot0)
+  -> launchd -> DataMigration -> backboardd -> SpringBoard
+  -> 1080x2160 iOS 16.7.16 lock screen
 ```
 
-Default boot arguments generated by `.github/workflows/xnu.yml`:
+Phase 3 verified boot arguments on `osborn`:
 
 ```
 rd=emmcroot0 emmcrw=1 rootrw=1
 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1
 wdt=-1 wdt_test=no_user_checkin cpus=4
-lavenderrpm=0 lavenderqup=0 lavgpu=30 lavgpudelay=3 lavgpuclk=160
-sweetcpul=58 sweetemmc_mode=2 sweetfb_hz=60 sweetouchi2c=1 sweetouchwait=0
-sweetlog=1 cs_debug=2 sweetwlan=4 sweetwlandelay=6 sweetmodem=3 sweetmodemdelay=20
+sweetemmc_mode=2 lavgpu=0 sweetfb_mdp=0 sweetfb_hz=30 sweetfb_stayon=1 sweetfb_noconsole=1
+sweetouchi2c=0 sweetkeys=0 sweetlog=0 sweetusb=3
 ```
 
-Optional overrides can be passed via the `extra_boot_args` workflow input (e.g. `sweetfb_mdp=0` to force single-buffer scanout). See [`docs/BOOT.md`](docs/BOOT.md) for flashing and log-capture details.
+See [`docs/BOOT.md`](docs/BOOT.md) for key combos, AVB 1.0 signing, and USB / `SANTONILOG1` log capture.
 
 ---
 
-## Build
+## Build & Sign
 
-This repository contains everything needed to build the `lavender` XNU kernel and boot shim. Apple's XNU source is fetched from Apple's open-source release at build time; Apple binaries (IPSW, ADT, root filesystem) are never included.
+This repository tracks the `osborn` shim/ADT/DTB/AVB1 additions on top of the `lavender` XNU patch series (`0001`–`0760`). Apple's XNU source is fetched from Apple's open-source release at build time; Apple binaries (IPSW, product ADT, root filesystem) are never included.
 
-1. **Kernel & boot image (`iosboot.img`)**: Run [`.github/workflows/xnu.yml`](.github/workflows/xnu.yml) via `workflow_dispatch` (or push to `xnu/patches/`). It runs host tests + unified-diff validation, builds `kernel.development.lavender` on `macos-15-intel`, and packs `iosboot.img` / `iosboot-quiet.img` (checking the 7,340,032-byte ABL size limit).
-2. **Package-only repack**: Supply `kernel_source_run_id` (and optionally `extra_boot_args`) to repack a new boot image in ~1 minute without recompiling XNU.
-3. **Root filesystem**: Extract `OS.dmg`, `SystemOS.dmg`, and `AppOS.dmg` from the iPhone X (`D22AP`) iOS 16.7.16 IPSW and build the HFSX image (`22208 MiB` fits 32 GB `lavender` `userdata`).
-4. **Flash**: Flash the root image to `userdata` and `iosboot.img` to `boot` / `recovery` (via fastboot or OrangeFox/TWRP `dd`).
+1. **Kernel (`kernel.development.lavender`)**: Built by [`.github/workflows/xnu.yml`](.github/workflows/xnu.yml) on `macos-15-intel` (or reused via `kernel_source_run_id`).
+2. **Shim (`osborn`)**: Build with `BOARD=osborn`, `resources/osborn_dtb.bin`, and `tools/mkadt.py --board osborn`:
+   ```bash
+   BOARD=osborn ROOTDEV=emmcroot0 NO_DUMMY_RAMDISK=1 \
+     EXTRA_CMDLINE="..." shim/build.sh /path/to/kernel.development.lavender
+   ```
+3. **AVB 1.0 Sign**: Smartisan ABL requires a valid AVB 1.0 `BootSignature` on `recovery`:
+   ```bash
+   python3 tools/sign_avb1.py -i shim/out/shim-boot.img -o osborn-signed.img --target /recovery
+   ```
+4. **Root filesystem & Flash**: Build the `22208 MiB` HFSX image from the iPhone X (`D22AP`) iOS 16.7.16 IPSW, flash to `userdata` (`46.93 GiB` on `osborn`), flash `osborn-signed.img` to `recovery`, and boot with **Power + Volume Down**.
 
-See [`docs/BUILD.md`](docs/BUILD.md) for full commands and caveats.
+See [`docs/BUILD.md`](docs/BUILD.md) for full instructions and verification commands.
 
 ---
 
 ## Repository layout
 
 ```
-README.md                   this file
-README.es.md                Spanish summary
-docs/                       hardware, build, boot, audio, wifi, achievements, roadmap, legal
-xnu/patches/                full XNU patch series (0001-0192 base, 0200-0729 lavender)
-  support/                  native IOKit drivers staged post-patch (LavenderQUPI2C, LavenderRPMGLINK)
-shim/                       boot shim (Android boot image -> XNU)
-resources/lavender_dtb.bin  board DTB accepted by ABL
-drivers/                    synced source mirrors of key lavender drivers (display, gpu, wifi, storage, touch, power)
-tools/                      shim/ADT/payload builders, log pull/decoder, root helpers
-tests/                      patch validation and host tests (SDHCI mock, GPT, log ring, USB/keys)
-.github/workflows/xnu.yml   kernel, shim, and userdata CI
+README.md                   this file (Smartisan Nut Pro 2 / osborn)
+README.es.md                Spanish summary (osborn)
+docs/
+  HARDWARE-OSBORN.md        full osborn FDT, RAM, MDP5, GPT, GPIO, and bring-up report
+  WHAT-WORKS.md             osborn Phase 0-3 status + upstream lavender reference
+  BUILD.md, BOOT.md, ...    build, AVB 1.0 signing, boot/log capture, restore runbook
+xnu/patches/                full XNU 8796 patch series (0001-0760)
+  support/                  native IOKit drivers staged post-patch
+shim/                       boot shim (BOARD_OSBORN 1080x2160 + [0x80000000, ...] guard)
+resources/
+  osborn_dtb.bin            Smartisan Nut Pro 2 DTB (msm-id 0x13d, board-id 0x1000b)
+  lavender_dtb.bin          upstream Redmi Note 7 DTB
+drivers/                    synced source mirrors of XNU drivers
+tools/
+  sign_avb1.py              AVB 1.0 BootSignature signer/verifier for osborn ABL
+  mkadt.py, check_payload.py, ...
+tests/                      patch validation and host tests
+.github/workflows/xnu.yml   kernel, rootfs, and payload CI
 ```
 
 ---
 
 ## Legal
 
-This is a non-commercial research project. XNU is open source under the Apple Public Source License; the iOS userland, IPSW, device trees, and other Apple binaries are **not** distributed in this repository. Downloading and using Apple firmware may be subject to Apple's EULA and local law. Do not use this project with personal data or an Apple ID. See [`docs/LEGAL.md`](docs/LEGAL.md).
+This is a non-commercial research project. XNU is open source under the Apple Public Source License; the iOS userland, IPSW, device trees, and other Apple binaries are **not** distributed in this repository. Do not use this project with personal data or an Apple ID. See [`docs/LEGAL.md`](docs/LEGAL.md).
 
 ---
 
-## Contributing
+## Contributing / Next Targets
 
-Current high-priority targets:
-- End-to-end WCN3990 Wi-Fi scan/WPA2-PSK join and modem SSR stability (`0725`–`0729`).
-- Instrumenting and fixing the SDHCI ADMA2 read-path contention behind occasional `dyld` zero-read aborts under memory pressure.
-- Audio bring-up (PM660L + LPASS/SoundWire + ADSP, see [`docs/AUDIO.md`](docs/AUDIO.md)).
-- Device screenshots from `lavender` running `0729`+ to replace the removed upstream gallery.
+- **Phase 4:** Implement `osborn` physical button mapping (PM660 PON `resin` for Vol+, TLMM GPIO 42 for Vol-) and QUP4 `synaptics_dsx@4b` touch (`1080×2160`).
+- **Phase 5:** Enable Adreno 512 GPU (`LavenderGPU` + `sweetgl.dylib`) and MDP5 60 Hz double-buffered scanout on the BOE TD4310 `1080×2160` panel.
+- **Phase 6:** Bring up WCN3990 Wi-Fi (`wlanmdsp.mbn` + `bdwlan.*`) and `sweet-ssh.py` static `ue0` persistence for SSH over USB.

@@ -1,94 +1,49 @@
-# Roadmap
+# Roadmap (`osborn` / Smartisan Nut Pro 2)
 
-The port boots to the iOS 16.7.16 lock screen and home screen; touch, buttons and USB already work. The next work is ordered by what blocks actual use.
+Phases 0–3 on `osborn` are complete: the device boots an AVB 1.0 self-signed `recovery` shim into XNU 8796 (`[0xB0000000, 0x100000000)` 1.25 GiB), mounts the `22208 MiB` HFSX root from `userdata` via ADMA2 (`~38 MiB/s`), runs USB CDC-NCM networking, and reaches the `1080×2160` `SpringBoard` lock screen.
 
-## P0 — make the device usable
+---
 
-1. **Novatek NT36672 touch**: done (patches `0193`–`0208`, `0230`, `0231`, `0234`).
-   - Taps, icon taps and the swipe-up unlock work on the device; 0 I2C errors and ~14 ms per idle read.
-   - Next: move from the bit-banged I2C to the QUP1 hardware block, and cut the per-frame `delay()` cost.
-   - Check the panel variant: Synaptics uses `0x20`; this unit is Novatek.
+## Completed Phases (0–3)
 
-2. **PM660/PM660L buttons**: done (patch `0201`, confirmed on the device).
-   - Power (PM660 KPDPWR), Volume Down (RESIN) and Volume Up (PM660L GPIO7) are mapped to HID. Lavender has no camera key.
-   - Check the `SWEET KEYS:` lines in `SANTONILOG1` and the `key=N down=…` events on a press.
-   - Power long-press should also be handled cleanly; the PMIC hardware reset is the fallback.
-   - This unblocks rebooting and testing the second boot.
+- **Phase 0 — Hardware capture & baseline CI:** Live FDT, GPT, `dmesg`, firmware blobs (`a512_zap.*`, `wlanmdsp.mbn`, `bdwlan.*`), and partition backups captured; documented in [`docs/HARDWARE-OSBORN.md`](HARDWARE-OSBORN.md).
+- **Phase 1 — Bare-metal shim & display:** `BOARD_OSBORN` (`1080×2160`, `[0x80000000, ...)` guard, `resources/osborn_dtb.bin`, `tools/sign_avb1.py` AVB 1.0 signing) booted from `recovery` and displayed the Apple logo at `0x9d400000`.
+- **Phase 2 — XNU 8796 + USB CDC-NCM:** Booted read-only with `[0xB0000000, 0x100000000)` (`1.25 GiB`), `cpus=4`, `sweetusb=3`, `sweetusbhold=1`; CDC-NCM (`192.168.7.2`) + UDP 5140 live logs stable past 180 s.
+- **Phase 3 — eMMC ADMA2 + HFSX root & `SpringBoard`:** Booted `22208 MiB` HFSX `userdata` with `sweetemmc_mode=2`, `lavgpu=0`, `sweetfb_mdp=0`; completed `DataMigration`, sustained `38,238 KiB/s` ADMA2 reads, and reached `1080×2160` `SpringBoard` lock screen (`SWEET FB: swap 10..17`).
 
-3. **USB gadget**: done. CDC-NCM network and live log work from Windows (patches `0200`, `0210`–`0213`). Next: adb-style shell or file transfer over it.
-   - DWC3 device mode with CDC-ECM and the UDP live log: `sweetusb=1` (read-only probe), `2` (gadget), `3` (also power up the GDSC/clocks).
-   - On the first boot, read `SWEET USB: GDSC … (on|off)`. If ABL leaves the PHY regulators off, the next step is the PM660 LDOs plus the DTB `qcom,qusb-phy-init-seq`.
-   - Windows has no CDC-ECM driver: add an NCM function, or use macOS/Linux as the host.
-   - This gives `adb`/live logs and makes recovery much easier.
+---
 
-4. **Screen colours** (to verify)
-   - The lock screen and the home screen are upright (an earlier "rotated 90°" note was wrong), but the date, clock and status bar render red/orange in both.
-   - Check whether that is the iOS 16 wallpaper tint or a framebuffer pixel-format (channel order/alpha) issue before changing anything.
-   - Touch coordinates map to the panel as it is: native portrait 1080×2340.
+## Next Milestones (Phases 4–6+)
 
-5. **PosterBoard / lock-screen poster**
-   - SpringBoard's `prewarm` XPC reaches `PosterBoard`, which traps in
-     `-[PBFPosterExtensionDataStore _stateLock_setupSwitcherConfigurationForFirstTime]`
-     (assertion on `_stateLock_switcherConfiguration`) and is restarted by launchd.
-   - Reproduce with `sweetnopb=1` (patch `0217`) and the swap telemetry (`0215`): if the UI
-     lives without the poster, the gate is its data store, not the renderer.
-   - Fix directions: reset the persisted data store on the HFSX root, or adopt bergamota's
-     userland swizzles for the HFS/no-data-protection checks (`sweetfp.m`, `sweetpb26.m`).
-   - Not caused by the empty `IOAcceleratorES`: the symbolicated stack never enters Metal.
+### Phase 4 — Touch (`synaptics_dsx@4b` QUP4) & Physical Buttons (P0)
 
-6. **Second boot / boot time**
-   - Done: the second boot skips the data migration (`DataMigration` plist).
-   - Still ~18 min to the lock screen: use the USB live log (`sweetusb=2`) to find where the time goes.
+1. **Physical buttons (`sweetkeys`):**
+   - `osborn` hardware mapping differs from `lavender`:
+     - Power = PM660 PON `kpdpwr` (same)
+     - **Volume Up** = PM660 PON `resin` (remapped from `lavender` Vol-)
+     - **Volume Down** = **TLMM GPIO 42** (`0x2a`, active-low, pull-up)
+     - Smart Key (optional) = TLMM GPIO 44 (`0x2c`, active-low, pull-up)
+2. **Touch (`synaptics,dsx-i2c`):**
+   - BLSP1 **QUP4** I2C (`0x0c178000`, IRQ SPI `0x62` / 98, TLMM `gpio14`/`gpio15`) at slave address **`0x4b`**.
+   - IRQ GPIO `67`, reset GPIO `66` (verify incell BOE TD4310 reset GPIO `53` sequencing).
+   - Coordinate geometry `1080×2160` with `synaptics,x-flip` / `synaptics,y-flip` verification.
+   - Fix `tools/mkadt.py` unreachable `elif board == 'osborn':` branch so ADT emits `synaptics-touchscreen` on QUP4 `0x0c178000` (`0x4b`) instead of inheriting `lavender`'s `novatek-touchscreen`.
+3. **Persistent SSH over USB (`sweet-ssh.py`):**
+   - Stage `sweet-ssh.py` static `configd` `ue0` configuration in the HFSX rootfs so `192.168.7.2` remains reachable after `SpringBoard` boots.
 
-## P1 — platform completeness
+### Phase 5 — Adreno 512 GPU & MDP5 60 Hz Scanout (P1)
 
-7. **Data volume / preboot**
-   - `libignition: failed to lookup preboot: 25` and `mount: data volume missing` are still present.
-   - Create a proper data volume or bind the preboot paths; reduce the first-boot migration.
-   - whyred reached its home screen without a full preboot, so this may be a warning rather than a hard gate.
+1. **Adreno 512 (`LavenderGPU` + `sweetgl.dylib`):**
+   - Verify `a512_zap.{b00,b01,b02,elf,mdt}` + `a530_{pfp,pm4}.fw` loading on `osborn` (`0x05000000`) with `[0xB0000000, 0x100000000)` RAM layout and carve-out clearances.
+2. **MDP5 hardware double-buffered scanout (`sweetfb_mdp=1 sweetfb_hz=60`):**
+   - Verify SDM660 MDP5 SSPP + `CTL0` `CTL_FLUSH` vsync sync on the BOE TD4310 `1080×2160` panel.
 
-8. **GPU**
-   - Adreno 512 has no iOS driver. The empty `IOAcceleratorES` is only a workaround.
-   - Investigate a Mesa/freedreno path or a minimal `IOAccelerator` that serves `IOSurface`.
-   - The topaz port has GPU work on a related Adreno generation; use it as a reference, not a transplant.
+### Phase 6 — WCN3990 Wi-Fi (P1)
 
-9. **RTC**
-   - Set the PMIC RTC so the date is not 1969/December 31.
+- Stage `osborn`'s `wlanmdsp.mbn`, `bdwlan.*`, and `Data.msc` from `modem` and validate SDM660 MSS PIL + GLINK/QRTR + WCN3990 (`0x18800000`) `en0` / `Apple80211` bring-up (`sweetwlan=4 sweetmodem=3`).
 
-10. **Wi-Fi / Bluetooth**
-   - WCN3990 firmware/driver is missing. The whyred/topaz trees have reference code.
+### Future Research (P2)
 
-11. **Audio**
-    - The phone is **not** a WCD9335/SLIMbus board: the live DTBO disables `slim_aud`, and
-      the enabled card is `qcom,sdm660-asoc-snd` with the PM660L analog codec (SPMI
-      `0xf000`), the LPASS digital codec (`0x152c0000`)/SoundWire master (`0x152c1000`) and
-      the ADSP (PAS 1). Speaker = AFE `INT4_MI2S_RX`; headphones = `INT0_MI2S_RX`;
-      microphone = `INT3_MI2S_TX`.
-    - `0500` (read-only platform probe) is written and its host tests pass; the ladder
-      through the TrustZone/PAS load, GLINK/APR, codec, AFE stream and the iOS HAL plug-in
-      is in [`docs/AUDIO.md`](AUDIO.md) and
-      [`docs/AUDIO-BRIEF.md`](AUDIO-BRIEF.md).
-    - Next: build/boot `0500` (`lavaud=1`), then `0501` power-up and `0502` firmware read.
-
-12. **Battery gauge**
-    - The current fallback is static (100 %, 4200 mV). Add the PM660 gauge.
-
-## P2 — research
-
-13. **4 KiB pages / 8 cores**
-    - XNU supports 4 KiB on arm64, but the iOS 16 userland assumes 16 KiB.
-    - The 16 KiB Gold-only path is the supported one; 4 KiB/8 cores is a separate experiment.
-
-14. **Performance**
-    - Software rendering, synchronous eMMC writes and a single boot CPU were the main costs.
-    - With `cpus=4` and the eMMC write fix, the lock screen is reachable; the UI is still slow.
-
-15. **Daily driver**
-    - Not a goal. The port has no data protection, no SEP, permissive AMFI/sandbox and no usable cellular/Wi-Fi/audio.
-
-## How to help
-
-- Test on other lavender variants (panel/touch differences) and report the I2C addresses.
-- Provide sanitized boot logs and `SANTONILOG1` dumps.
-- Send patches for touch, buttons, USB or orientation with a clear test procedure.
-- Do not include Apple binaries, personal data or Apple IDs in issues.
+- **Audio:** `max98927@3a` on QUP2 (`0x0c176000`, reset GPIO 43) + PM660L analog codec (`0xf000`) + ADSP.
+- **Bluetooth & Camera:** WCN3990 BT UART (`bt_wcn3990`) and camera sensors.
+- **Daily driver:** Not a goal (permissive AMFI/sandbox, no SEP, no cellular).

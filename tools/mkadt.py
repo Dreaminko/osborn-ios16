@@ -49,6 +49,15 @@ BOARDS = {
         'ecid': 0x5748595245440001,          # 'WHYRED\0\1', synthetic
         'manifest': b'whyred boot manifest',
     },
+    'osborn': {
+        'name': 'osborn', 'soc': 'sdm660',
+        'panel_w': 1080, 'panel_h': 2160,
+        'cpu_hz': 2200000000,
+        'ecid': 0x4f53424f524e0001,          # 'OSBORN\0\1', synthetic
+        'manifest': b'osborn boot manifest',
+        'phys_base': 0xB0000000,
+        'mem_size': 0x50000000,              # 1.25 GiB contiguous [0xB0000000, 0x100000000), strictly < 4 GiB
+    },
 }
 DEFAULT_BOARD = 'lavender'
 FB_W, FB_H = BOARDS[DEFAULT_BOARD]['panel_w'], BOARDS[DEFAULT_BOARD]['panel_h']
@@ -100,7 +109,8 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     cfg = BOARDS[board]
     fb_w, fb_h, fb_stride = cfg['panel_w'], cfg['panel_h'], cfg['panel_w'] * 4
     fb_size = fb_stride * fb_h
-    phys_base, mem_size = PHYS_BASE, MEM_SIZE
+    phys_base = cfg.get('phys_base', PHYS_BASE)
+    mem_size = cfg.get('mem_size', MEM_SIZE)
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
@@ -187,7 +197,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
             ('canvas-width', u32(fb_w if native else 1125)),
             ('canvas-height', u32(fb_h if native else 2436)),
         ])]
-    if board == 'lavender':
+    if board in ('lavender', 'osborn'):
         arm_io_children.extend([
             node('tlmm', [
                 ph(),
@@ -216,6 +226,38 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
                     ('reg', u32(NVT_I2C_ADDRESS)),
                     ('lavender,irq-gpio-number', u32(NVT_IRQ_GPIO)),
                     ('lavender,reset-gpio-number', u32(NVT_RESET_GPIO)),
+                ]),
+            ]),
+        ])
+    elif board == 'osborn':
+        arm_io_children.extend([
+            node('tlmm', [
+                ph(),
+                ('device_type', cstr('gpio-controller')),
+                ('compatible', cstr('qcom,sdm660-pinctrl')),
+                ('reg', u64(TLMM - SOC_BASE, TLMM_SIZE)),
+            ]),
+            node('i2c0', [
+                ph(),
+                ('device_type', cstr('i2c-controller')),
+                ('compatible', cstr('qcom,i2c-msm-v2')),
+                ('reg', u64(0x0C178000 - SOC_BASE, I2C0_SIZE)),
+                ('reg-names', cstr('qup_phys_addr')),
+                ('interrupts', u32(0, 0x62, 4)),
+                ('interrupt-parent', u32(gic_phandle)),
+                ('interrupt-names', cstr('qup_irq')),
+                ('qcom,clk-freq-in', u32(I2C0_INPUT_HZ)),
+                ('qcom,clk-freq-out', u32(I2C0_OUTPUT_HZ)),
+                ('clock-names', cstr('iface_clk') + cstr('core_clk')),
+                ('status', cstr('ok')),
+            ], [
+                node('synaptics-touchscreen', [
+                    ph(),
+                    ('device_type', cstr('touchscreen')),
+                    ('compatible', cstr('synaptics,dsx-i2c')),
+                    ('reg', u32(0x4B)),
+                    ('lavender,irq-gpio-number', u32(67)),
+                    ('lavender,reset-gpio-number', u32(66)),
                 ]),
             ]),
         ])
@@ -266,7 +308,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     root_children = [chosen, defaults, cpus, arm_io, fbcon, buttons, sdhci]
-    if board == 'lavender':
+    if board in ('lavender', 'osborn'):
         root_children.append(node('soc', [
             ph(),
             ('compatible', cstr('simple-bus')),
@@ -282,7 +324,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD, product_adt=
         ]))
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,' + cfg['name']) + cstr('xiaomi,sweet') + cstr('qcom,' + cfg['soc']) + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr(('smartisan,' if board == 'osborn' else 'xiaomi,') + cfg['name']) + cstr('xiaomi,sweet') + cstr('qcom,' + cfg['soc']) + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
@@ -299,7 +341,7 @@ if __name__ == '__main__':
     if '--board' in args:
         at = args.index('--board')
         if at + 1 >= len(args):
-            print("mkadt.py: --board needs lavender or whyred", file=sys.stderr)
+            print("mkadt.py: --board needs lavender, whyred, or osborn", file=sys.stderr)
             sys.exit(2)
         board = args[at + 1].lower()
         del args[at:at + 2]
@@ -315,7 +357,7 @@ if __name__ == '__main__':
         product_adt = args[at + 1]
         del args[at:at + 2]
     if not args:
-        print("Usage: mkadt.py OUT.adt [--board lavender|whyred] [--dump] [--qemu] [--native]",
+        print("Usage: mkadt.py OUT.adt [--board lavender|whyred|osborn] [--dump] [--qemu] [--native]",
               file=sys.stderr)
         sys.exit(1)
     root = build(qemu='--qemu' in args, native='--native' in args, board=board, product_adt=product_adt)

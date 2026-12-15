@@ -1,106 +1,50 @@
 # What works / what does not
 
-This is the honest state of the lavender port as of **2026-12-03** (through patch `0729`). The device boots to iOS 16.7.16 with Adreno 512 GPU acceleration (`LavenderGPU` + `sweetgl.dylib`), SDM660 MDP5 hardware double-buffered scanout, and the WCN3990 Wi-Fi + `en0`/`Apple80211` stack; it is still an active research bring-up, not a daily driver.
+This repository targets the **Smartisan Nut Pro 2 (`osborn` / `OS105`)** bring-up on top of the `lavender-ios16` (`lavender`) SDM660 XNU 8796 + iOS 16.7.16 (`20H392`) codebase. It is an active research bring-up, not a daily driver.
 
-## Works
+---
 
-| Subsystem | Status | Evidence |
+## Smartisan Nut Pro 2 (`osborn`) Bring-up Status
+
+| Phase / Subsystem | Status | Notes & Evidence |
 | --- | --- | --- |
-| XNU kernel | Works | `kernel.development.lavender`, Mach-O arm64, `xnu-8796` |
-| CPU | Works | 4× Cortex-A73 Gold, 16 KiB pages; `SWEET CPU: requested=4 selected=4` |
-| GICv3 | Works | GIC distributor/redistributor, SPIs; timer interrupts |
-| Timers | Works | Virtual and physical timer, 19.2 MHz reference |
-| eMMC enumeration | Works | CMD0/1/2/3/9/7/8, EXT_CSD, 25 MHz 8-bit high-speed |
-| eMMC reads | Works | PIO/SDMA, LBA0 MBR check, HFSX mount |
-| eMMC writes | Works | CMD24/CMD25, journal replay, log ring; no CMD24/25 timeouts after patch 0192 |
-| HFSX root | Works | `rd=emmcroot0`, read-write, `/System`, `/private/var`, `/var` symlink |
-| Framebuffer / MDP5 | Works | AppleCLCD 1080×2340, stride 4320, SDM660 MDP5 hardware double-buffered scanout (`0727`–`0729`) with `CTL_FLUSH` vsync wait, partial-rect back-buffer seeding, and scatter-gather GPU dcache flush |
-| IOSurface / software composition | Works | `SWEET SURF` surfaces, `SWEET FB` swaps |
-| `launchd` | Works | PID 1, `mount-phase-1/2`, `Early boot complete` |
-| `backboardd` | Works | IOKit matches, surfaces, display on, swaps |
-| `SpringBoard` | Works | Execs, opens `AppleKeyStore`, `IOPMrootDomain` |
-| iOS boot UI | Works | Apple logo, progress bar, lock screen |
-| SpringBoard home screen | Works | Grid with app icons, dock, notification badge and the App Library pill (`docs/images/home-screen.png`); both widget slots keep the `Esperando…` placeholder |
-| Settings | Works | The whole Settings list renders and scrolls (`docs/images/settings.jpg`) |
-| Siri setup screen | UI only | The first-run Siri screen appears (`docs/images/siri-setup.jpg`); no microphone or speaker behind it |
-| Skylight self-tests | Works | The boot console prints the window server's software blit tests (`sk_copy64_*`, `sk_copy32_*`, `sk_zero_*`, `memcmp`) as `PASSED` under the Apple logo (`docs/images/boot-self-tests.jpg`) |
-| Touch | Works (slow) | Novatek NT36672A, bit-banged I2C (patches `0193`–`0208`, `0230`): taps and swipes reach iOS; ~14 ms per idle read, up to ~65 ms per full frame |
-| Code signing bring-up | Works | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1` |
-| AMFI / AKS stubs | Partial | Built-in AMFI policy, `AppleKeyStore` user client; `WrapKey` (selector 10) returns `kIOReturnUnsupported` |
-| Buttons | Works | Patch `0201`: Power (PM660 KPDPWR), Volume Down (RESIN), Volume Up (PM660L GPIO7) over the SPMI arbiter v3, `SWEET HID: key … (1 clients)` |
-| USB network | Works | Patches `0200`, `0210`–`0213`: QUSB2 PHY power-up and UTMI mux release, Linux DWC3 bring-up, CDC-NCM. Windows 11 binds UsbNcm (426 Mbps link), `ping 192.168.7.2` 70/70, live kernel log on UDP 5140 |
-| Panel orientation | Works | Portrait and upright, full 1080×2340 panel (`docs/images/lock-screen.jpg`, `docs/images/home-screen.png`) |
-| Persistent log | Works | 4 MiB `SANTONILOG1` ring on SYSTEM; `sweet-log.py` decodes it |
-| DataMigration skip | Partial | `com.apple.DataMigration.plist` with `LastSystemVersion=20H392`; first boot still migrates, later boots should skip |
-| Battery fallback | Partial | Static 100 %, 4200 mV; no gauge |
-| Watchdog stub | Partial | `IOWatchdog` accepts check-ins, never fires; `wdt=-1` |
+| Phase 0: Hardware capture & baseline CI | **Done** | Captured live FDT/GPT/firmware/backups in `local-dump/`; documented in [`docs/HARDWARE-OSBORN.md`](HARDWARE-OSBORN.md); baseline CI Run `49585604955` green |
+| Phase 1: Bare-metal Shim & Display | **Done** | AVB 1.0 self-signed shim (`tools/sign_avb1.py`) booted from `recovery` on `osborn` (`0x9d400000`, 1080×2160); Silver `0x51AF8014` woke Gold `0x100` (`0x51AF8002`, `TGran16=1`), `SELF=0x80080000`, `DTB=0x83200000`, `RAMBASE=0x80000000`, `GICD=0x12`, `GICR=0x17B80000`, centered Apple logo |
+| Phase 2: XNU 8796 + USB CDC-NCM | **Done** | Booted XNU 8796 (`osborn-phase2-xnu-signed.img`) read-only with `[0xB0000000, 0x100000000)` (1.25 GiB), `sweetusbhold=1 sweetusb=3 cpus=4`; USB CDC-NCM (`192.168.7.2`, 1–2 ms ping) delivered UDP 5140 live logs (`phase2-usb.log`: `hold 20s .. rx 250 tx 39`) and stayed stable past `hold 180s` (`rx 484 tx 54`) |
+| Phase 3: eMMC ADMA2 + HFSX Root / SpringBoard | **Done** | Booted `osborn-phase3-sw-mode2-signed.img` (`sweetemmc_mode=2`, `lavgpu=0 sweetfb_mdp=0`) on `22208 MiB` HFSX `userdata` (CI Run `49598437042`); completed `DataMigration`, reached `1080×2160` `SpringBoard` lock screen (`t=1175..1200s`, `swap 10..17`), ADMA2 read `38238 KiB/s` |
+| Phase 4: Touch (`synaptics_dsx@4b` QUP4) & Buttons | Pending | Vol+ = PON `resin`, Vol- = TLMM GPIO 42; touch on BLSP1 QUP4 (`0x0c178000`, `0x4b`, GPIO 67/66, `1080×2160`) |
+| Phase 5: Adreno 512 GPU & MDP5 60 Hz | Pending | Local `a512_zap.*` and `a530_{pfp,pm4}.fw` extracted |
+| Phase 6: WCN3990 Wi-Fi | Pending | Local `wlanmdsp.mbn`, `bdwlan.*`, and `Data.msc` extracted |
 
-## Does not work yet
+### `osborn` Subsystem Breakdown
 
-| Subsystem | Status | Why / next step |
+| Subsystem | Status | Evidence / Notes |
 | --- | --- | --- |
-| Camera button | N/A | Lavender has no camera key; the DTB `camera_*` entries are reference-board leftovers |
-| GPU acceleration (Adreno 512) | Works (active bring-up) | `LavenderGPU` + Mesa Freedreno `FD512` (`sweetgl.dylib`), async GPU ring, 192 MiB early contiguous GPU pool (`0720`–`0728`). Remaining work: memory pressure & edge-case rendering polish |
-| PosterBoard / wallpaper | Color preview works | Native catalog scan, explicit private extension-point registration and a CPU preview fallback brought up the gallery. Applying a Color wallpaper is still unverified. Astronomy and Collections hit extension check-in timeouts. See [Troubleshooting](TROUBLESHOOTING.md#add-new-wallpaper-is-empty-or-stays-on-a-loader) |
-| Camera | Missing | Camera stack and button are not implemented |
-| Wi-Fi (WCN3990) | In progress | SDM660 MSS/MODEM auth, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WCN3990 SNOC radio stack, and early-attached `en0`/`IO80211Controller` (`0722`–`0729`, `sweetwlan=4 sweetmodem=3`). End-to-end scan/join stability under test |
-| Bluetooth | Missing | `bluetoothd` respawns without hardware |
-| Audio | Missing | The phone uses the PM660L analog codec + LPASS digital codec/SoundWire and the ADSP, not the WCD9335: the DTBO disables `slim_aud`. Patch `0500` is a read-only platform probe (`lavaud=1`); no sound yet. See [Audio](AUDIO.md). |
-| Battery gauge | Partial | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`), with periodic static fallback (`100%`, 4200 mV) under SPMI contention |
-| Home screen widgets | Missing | Both slots stay on `Esperando…`: the WidgetKit extension never delivers a first timeline |
-| Screen colours | To verify | Date, clock and status bar render red/orange on the lock screen and on the home screen: wallpaper tint or framebuffer colour format, not checked |
-| RTC | Partial | Patch `0220` reads the PM660 RTC and removes the 30 s `IORTC` wait. Its raw count is not Unix time: each unit needs `sweetrtcoff=` measured once in TWRP, and the home-screen clock still shows `mié 4 feb 05:28` |
-| `preboot` | Partial | `libignition: failed to lookup preboot: 25`; boot continues unsealed |
-| Data volume | Partial | `mount: data volume missing, but not required in env: 0`; `/private/var` is on the root HFSX |
-| Second boot | Partial | Runs without the data migration and reaches the lock screen in ~2–3 min with the ADMA2 read path (`0233`); it was ~18 min with PIO reads |
-| Daily driver | No | This is a research bring-up |
+| XNU kernel | **Works** | `xnu-8796`, `kernel.development.lavender`, Mach-O arm64, `PHYS_BASE=0xB0000000`, `MEM_SIZE=0x50000000` (1.25 GiB contiguous above `ramoops_mem@ac000000`) |
+| CPU | **Works** | 4× Cortex-A73 Gold (`0x100..0x103`, 16 KiB pages, `TGran16=1`, `cpus=4`); 4× Cortex-A53 Silver parked via PSCI |
+| GICv3 & timers | **Works** | `0x17a00000` / `0x17b00000` (`GICD=0x12`, `GICR=0x17B80000`), 19.2 MHz timer (`0x17920000`) |
+| eMMC (SDCC v5) | **Works** | Samsung `DH6DMB` 64 GB (`0x0c0c4000`, SPI 110); `sweetemmc_mode=2` ADMA2 sustained `38,238 KiB/s` read |
+| HFSX root | **Works** | `22208 MiB` iOS 16.7.16 (`20H392`) rootfs on `userdata` (`mmcblk0p49`, `46.93 GiB`), `rd=emmcroot0` |
+| Display / `SpringBoard` | **Works (SW)** | BOE TD4310 `1080×2160` portrait, stride `4320`, `0x9d400000`; `lavgpu=0 sweetfb_mdp=0`, reached lock screen (`SWEET FB: swap 10..17`) |
+| USB network (CDC-NCM) | **Works** | `192.168.7.2`, 1–2 ms ping, UDP 5140 live console (`phase2-usb.log` / `phase3-usb.log`); `sweet-ssh.py` static `ue0` persistence not yet applied |
+| Touch (`synaptics_dsx@4b`) | **Pending** | Booted with `sweetouchi2c=0` in Phase 3; Phase 4 adapts QUP4 (`0x0c178000`, `0x4b`, `1080×2160`) |
+| Physical buttons | **Pending** | Booted with `sweetkeys=0` in Phase 3; Phase 4 maps PON `resin` -> Vol+ and TLMM GPIO 42 -> Vol- |
+| Adreno 512 / MDP5 60 Hz | **Pending** | Phase 5 target (`a512_zap.*` extracted locally) |
+| WCN3990 Wi-Fi | **Pending** | Phase 6 target (`wlanmdsp.mbn` & `bdwlan.*` extracted locally) |
+| Audio / BT / Camera | **Missing** | MAX98927L (`0x0c176000` `@3a`) + PM660L analog codec, WCN3990 BT, and camera not implemented |
 
-## Boot milestones observed in the log
+---
 
-```
-Darwin Kernel Version 22.6.0
-SWEET CPU: requested=4 selected=4 (limit=8)
-SWEET CPU: 4/4 CPUs initialized, SGI1 verified
-WHYRED SDHCI: enumeration complete: 25 MHz, 8-bit, high-speed
-BSD root: emmcroot0
-hfs: mounted iOSRoot on device b(2, 0)
-exec launchd
-WHYRED LOG: first flush ok (13300 bytes, header ok)
-Early boot complete. Continuing system boot.
-SWEET FB: display on
-SWEET FB: swap 1..6
-exec SpringBoard
-```
+## Upstream Baseline: Redmi Note 7 (`lavender`)
 
-The lock screen, then the home screen, are the current end state. There is no panic and no eMMC timeout in the successful boot.
+The `osborn` port builds on the upstream `lavender` SDM660 tree (through patch `0729` / `0760`), where the shared SDM660 kernel drivers were originally brought up:
 
-## Boot console before the lock screen (userland)
-
-The framebuffer console also prints the window server's own self-tests while the Apple logo and the progress bar are still on screen (photo: `docs/images/boot-self-tests.jpg`):
-
-```
-Skylight: running Skylight self-tests
-Skylight: sk_copy64_8 ... PASSED
-Skylight: sk_copy32_8 ... PASSED
-Skylight: sk_copy64_16 ... PASSED
-...
-Skylight: sk_copy64_64x ... PASSED
-Skylight: sk_copy64_4x ... PASSED
-Skylight: sk_zero_16 ... PASSED
-Skylight: sk_zero_128 ... PASSED
-Skylight: memcmp mask ... PASSED
-sys_memregion: calling kmInit
-```
-
-The `sk_copy*`/`sk_zero*` names are Skylight's software copy and clear blit paths: the same CPU path that later draws SpringBoard on the panel.
-
-## Known-good artifacts (not distributed here)
-
-| Artifact | Size | SHA-256 |
+| Subsystem | Upstream `lavender` Status | Notes |
 | --- | --- | --- |
-| Kernel `kernel.development.lavender` (0192, 30 s wait) | 17,836,144 B | `793d232f7c56be8e351e2fe6246b21515f20835c508e2cdbb72016d3830a87be` |
-| Shim `shim-boot-lavender-0192-lite-cpus4-2026-11-19.img` | 6,709,248 B | `ba282d7977a23189e084705606f71dbf2c226fbbc02475bc7891a6c4c44e9425` |
-| Root raw image with DataMigration plist | 16 GiB | hash printed by `fix-datamigration.sh` (not distributed) |
-| Root sparse image flashed to `userdata` | 11,626,409,816 B | `cec991082f4e7bf2ae30a5ebcabf75b096d44617f410a93a835b2fc324f971e0` |
-
-The 1 s timeout variant (`0192b`, kernel `2a6b5421…`) was rejected: it stopped at `cc_fips_test`. The 30 s variant is the one that reached the lock screen.
+| XNU kernel / CPU / GICv3 / SDCC v5 ADMA2 | Works | Shared SDM660 base (`cpus=4`, `sweetemmc_mode=2`, `rd=emmcroot0`) |
+| Adreno 512 GPU (`LavenderGPU` + `sweetgl.dylib`) | Works (active bring-up) | Patches `0720`–`0728`: async GPU ring, 192 MiB early contiguous pool, Mesa Freedreno `FD512` (pending Phase 5 verification on `osborn`) |
+| SDM660 MDP5 hardware double-buffered scanout | Works | `CTL0` + `CTL_FLUSH` vsync sync (`0727`–`0729`), `sweetfb_hz=60` (pending Phase 5 verification on `osborn`) |
+| WCN3990 Wi-Fi (`en0` / `Apple80211`) | In progress (`en0` attached) | Patches `0722`–`0729`: MSS/MODEM PIL (`sweetmodem=3`), RPM-SMD/GLINK/QRTR, RAM-cached TFTP (pending Phase 6 on `osborn`) |
+| USB CDC-NCM & SSH | Works | DWC3 + QUSB2 PHY (`0200`, `0210`–`0213`), verified on `osborn` in Phase 2/3 |
+| Touch / Buttons | Board-specific | `lavender` uses NT36672A on QUP1 and PM660L GPIO 7; `osborn` uses Synaptics DSX on QUP4 (`0x4b`) and TLMM GPIO 42 (Phase 4) |
+| Audio / Bluetooth / Camera | Missing / WIP | `lavaud` platform work in `0500`+ (`lavender` uses PM660L + LPASS; `osborn` also has `max98927@3a` on QUP2) |

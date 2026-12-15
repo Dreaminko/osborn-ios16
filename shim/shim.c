@@ -10,6 +10,7 @@
  */
 #include <stdint.h>
 #include "console.h"
+#include "fdt.h"
 #include "mmu.h"
 #include "loader.h"
 
@@ -53,6 +54,7 @@ static inline uint64_t rd64(uintptr_t a) { return *(volatile uint64_t *)a; }
 static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
 static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 
+extern char _head[];
 extern char secondary_entry[];
 
 static const char *stage;
@@ -295,6 +297,13 @@ void shim_main(uint64_t dtb)
 	uint64_t mmfr0 = rsr("id_aa64mmfr0_el1");
 	con_hex2("MMFR0", "lo=", (uint32_t)mmfr0, "tg16=", (mmfr0 >> 20) & 0xf);
 	con_hex2("MIDR", "el1=", (uint32_t)rsr("midr_el1"), "mpidr=", (uint32_t)rsr("mpidr_el1"));
+	con_hex("SELF", (uintptr_t)_head);
+	con_hex("DTB", dtb);
+	uint64_t ram_base = 0, ram_size = 0;
+	if (fdt_memory_range(dtb, &ram_base, &ram_size)) {
+		con_hex("RAMBASE", ram_base);
+		con_hex("RAMSIZE", ram_size);
+	}
 
 	/*
 	 * XNU requires 16K translation granule. ABL may start us on

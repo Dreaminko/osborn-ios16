@@ -1,33 +1,39 @@
-# Restore / rollback
+# Restore / rollback (`osborn` / Smartisan Nut Pro 2)
 
-This is a high-level runbook. The exact partition names and ROM layout are device-specific; verify them on your unit.
+This is the restore runbook for the **Smartisan Nut Pro 2 (`osborn` / `OS105`)**. Always verify partition names against your unit's captured GPT (`docs/HARDWARE-OSBORN.md`).
 
 ## What you need
 
-- A verified stock fastboot ROM for `lavender` (the same region/version is safest).
-- TWRP 3.7.0_9-0-lavender or a compatible recovery.
-- The backups of `persist`, `modemst1`, `modemst2`, `fsg`, `fsc`, `boot`, `dtbo`, `vbmeta`, `recovery` and the GPT head/tail.
+- Your off-device backups of `boot` (`mmcblk0p9`), `recovery` (`mmcblk0p10`), `abl` (`mmcblk0p18`), `vbmeta` (`mmcblk0p42`), `modemst1` (`mmcblk0p33`), `modemst2` (`mmcblk0p34`), `fsg` (`mmcblk0p6`), `persist` (`mmcblk0p35`), and the GPT head/tail.
+- A verified stock Smartisan ROM or TWRP image for `osborn`.
 - A stable USB cable and a charged battery.
 
-## Restore Android
+## Key combinations on `osborn`
 
-1. Enter fastboot (Power + Volume Down) or TWRP → Reboot → Bootloader.
-2. Verify the device:
+- **Power + Volume Up** = Fastboot
+- **Power + Volume Down** = Recovery (iOS shim or TWRP)
+
+## Restore Android / TWRP
+
+1. Enter Fastboot (**Power + Volume Up**) or TWRP.
+2. Verify the connection:
 
 ```bash
 fastboot devices
-fastboot getvar product      # lavender
-fastboot getvar unlocked     # yes
 ```
 
-3. Run the stock ROM's `flash_all.bat` (Windows) or the equivalent `flash_all.sh` (Linux/macOS). It restores `boot`, `recovery`, `system`, `vendor`, `cust`, `dtbo`, `vbmeta` and `userdata`.
-4. If you flash manually, **do not** erase `persist`, `modemst1/2`, `fsg`, `fsc` or the GPT. Those hold modem/IMEI/calibration data.
-5. `userdata` currently contains the HFSX iOS root. The stock ROM's `flash_all` overwrites it with an Android filesystem. If you flash only `boot`/`system`, Android will not mount `userdata`; format it with the stock recovery or `fastboot format userdata` (this erases the iOS root).
-6. Boot Android once and verify that the modem, IMEI and sensors are present. If not, restore `persist`/`modemst*` from the backups.
+3. Restore stock `boot` and `recovery` (or TWRP in `recovery`):
+
+```bash
+fastboot flash boot boot.img
+fastboot flash recovery recovery.img
+```
+
+4. **Do NOT touch** `xbl`, `abl`, `fsg`, `modemst1`, `modemst2`, `persist`, or the GPT during normal rollback unless recovering from corruption with your verified backups.
+5. `userdata` (`mmcblk0p49`, `46.93 GiB`) holds the HFSX iOS root. To boot Android again, format `userdata` (and `cache` / `ramdump` if required by Smartisan's `logic_data` layout) in TWRP or via `fastboot format userdata` (this erases the iOS root).
+6. Boot Android once and verify baseband/IMEI, Wi-Fi, and sensors are intact.
 
 ## Restore individual partitions from TWRP
-
-If you only need to recover a partition:
 
 ```bash
 adb push backup.img /tmp/backup.img
@@ -35,28 +41,8 @@ adb shell "dd if=/tmp/backup.img of=/dev/block/bootdevice/by-name/<partition> bs
 adb shell sync
 ```
 
-Double-check the target partition name and size. Never write a backup to the wrong block device.
+Double-check the target partition name and byte size before running `dd`.
 
-## GPT
+## Recovering from a stuck iOS boot
 
-- Use the **live dump** of your unit's GPT, not the generic GPT from a stock ROM. The lavender layout in the wild differs between units/firmwares.
-- The GPT head is at LBA 1 (offset 512) and the tail at the last LBA. Keep both.
-- If the GPT is corrupted, restore the head/tail only if you are sure the layout matches; otherwise use the stock ROM's `gpt` images or a full flash.
-
-## Recovering from the current iOS state
-
-The current port has no working buttons and no USB gadget while iOS runs. If the device is stuck at the lock screen:
-
-1. Hold **Power** 20–30 s (PMIC reset).
-2. Try **Power + Volume Down** 20–30 s, then **Power + Volume Up** 20–30 s.
-3. If nothing works, unplug the charger and let the battery drain.
-4. When off, charge and boot with **Power + Volume Up** for the shim, or **Power + Volume Down** for fastboot.
-5. To get TWRP back, flash `twrp-3.7.0_9-0-lavender.img` to `recovery` from fastboot.
-
-## Verify
-
-- `fastboot getvar product` is `lavender`.
-- The stock recovery/boot boots.
-- `persist`, `modemst1/2`, `fsg`, `fsc` are intact.
-- The GPT head/tail signatures (`EFI PART` at 512 and at the last LBA) are present.
-- Keep a copy of the backups off-device.
+With `sweetkeys=0` (pre-Phase 4), hold **Power** (or **Power + Volume Up**) for 15–30 s to trigger a PMIC hardware reset into Fastboot, or **Power + Volume Down** to re-enter Recovery.

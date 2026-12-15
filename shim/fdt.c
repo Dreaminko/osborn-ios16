@@ -23,6 +23,15 @@ static int streq(const char *a, const char *b)
 	return *a == *b;
 }
 
+static int startswith(const char *s, const char *prefix)
+{
+	while (*prefix) {
+		if (*s++ != *prefix++)
+			return 0;
+	}
+	return 1;
+}
+
 static uintptr_t align4(uintptr_t a)
 {
 	return (a + 3) & ~3UL;
@@ -78,6 +87,58 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 		case FDT_NOP:
 			break;
 		default:	/* FDT_END or garbage */
+			return 0;
+		}
+	}
+}
+
+int fdt_memory_range(uintptr_t fdt, uint64_t *base, uint64_t *size)
+{
+	if (!fdt || be32(fdt) != FDT_MAGIC)
+		return 0;
+	uintptr_t p = fdt + be32(fdt + 8);		/* off_dt_struct */
+	uintptr_t strings = fdt + be32(fdt + 12);	/* off_dt_strings */
+	int depth = 0, in_memory = 0;
+
+	for (;;) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			const char *name = (const char *)p;
+			depth++;
+			in_memory = depth == 2 &&
+			    (streq(name, "memory") || startswith(name, "memory@"));
+			p = align4(skip_str(p));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_memory)
+				return 0;
+			depth--;
+			break;
+		case FDT_PROP: {
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (in_memory && streq((const char *)(strings + nameoff), "reg")) {
+				if (len >= 16) {
+					*base = ((uint64_t)be32(val) << 32) | be32(val + 4);
+					*size = ((uint64_t)be32(val + 8) << 32) | be32(val + 12);
+					return 1;
+				}
+				if (len >= 8) {
+					*base = be32(val);
+					*size = be32(val + 4);
+					return 1;
+				}
+				return 0;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
 			return 0;
 		}
 	}
