@@ -1707,10 +1707,19 @@ copy_surface(IOSurfaceRef s, uint32_t plane, GLenum target, GLenum format, GLenu
 {
 	bool planes = IOSurfaceGetPlaneCount(s) > 0;
 	size_t bpe = planes ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s);
+	if (bpe == 0) {
+		bpe = IOSurfaceGetBytesPerElement(s);
+	}
 	const void *base = planes ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
+	if (base == NULL) {
+		base = IOSurfaceGetBaseAddress(s);
+	}
 	if (base == NULL || bpe == 0 || pitch % bpe != 0) {
 		sweet_drm_log("sweetgl: %s: surface %u %zux%zu pitch %zu: cannot copy", why, IOSurfaceGetID(s), w, h, pitch);
 		return false;
+	}
+	if (type == 0x8D61 /* GL_HALF_FLOAT_OES */) {
+		type = GL_HALF_FLOAT;
 	}
 	GLint row = 0, align = 4, skip_rows = 0, skip_pixels = 0;
 	uint32_t seed = IOSurfaceGetSeed(s);
@@ -1722,8 +1731,14 @@ copy_surface(IOSurfaceRef s, uint32_t plane, GLenum target, GLenum format, GLenu
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-	GLint ifmt = format == GL_RED ? GL_R8 : format == GL_RG ? GL_RG8 :
-	    type == GL_HALF_FLOAT ? GL_RGBA16F : (GLint)format;
+	GLint ifmt = (GLint)format;
+	if (format == GL_RED) {
+		ifmt = type == GL_HALF_FLOAT ? GL_R16F : GL_R8;
+	} else if (format == GL_RG) {
+		ifmt = type == GL_HALF_FLOAT ? GL_RG16F : GL_RG8;
+	} else if (format == GL_RGBA && type == GL_HALF_FLOAT) {
+		ifmt = GL_RGBA16F;
+	}
 	glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum e = glGetError();
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
@@ -1800,15 +1815,7 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		img.format = gl_format(format, type, &img.internalformat);
 	}
 	set_swizzle(target, argb);
-	if (!multi && pitch % 64 != 0) {
-		if (format == 0) {
-			upload_format(fourcc, yuv ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s),
-			    &format, &type);
-		}
-		if (format != 0) {
-			return copy_surface(s, yuv ? plane : 0, target, format, type, w, h, pitch, why);
-		}
-	}
+	bool is_attach = strcmp(why, "attachImage") == 0;
 	uint32_t handle = 0;
 	uint64_t size = 0;
 	const char *step = img.format == PIPE_FORMAT_NONE ? "format" : "kernel import";
@@ -1825,6 +1832,15 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		.base = pbase,
 	};
 	img.res = img.format != PIPE_FORMAT_NONE ? surf_res_get(&key) : NULL;
+	if (img.res == NULL && !multi && !is_attach && pitch % 64 != 0) {
+		if (format == 0) {
+			upload_format(fourcc, yuv ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s),
+			    &format, &type);
+		}
+		if (format != 0) {
+			return copy_surface(s, yuv ? plane : 0, target, format, type, w, h, pitch, why);
+		}
+	}
 	if (img.res == NULL && img.format != PIPE_FORMAT_NONE &&
 	    sweet_drm_import_iosurface(IOSurfaceGetID(s), (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s),
 	    &handle, &size) == 0) {
@@ -1854,6 +1870,34 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		step = "mesa layout";
 		img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
 		surf_res_put(&key, img.res);
+	}
+	if (img.res == NULL && is_attach && img.format != PIPE_FORMAT_NONE && !multi) {
+		struct pipe_screen *screen = sweetgl_screen();
+		unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+		if (screen != NULL &&
+		    screen->is_format_supported(screen, img.format, PIPE_TEXTURE_2D, 0, 0, bind)) {
+			struct pipe_resource templ = {
+				.target = PIPE_TEXTURE_2D,
+				.format = img.format,
+				.width0 = (uint32_t)w,
+				.height0 = (uint16_t)h,
+				.depth0 = 1,
+				.array_size = 1,
+				.bind = bind,
+			};
+			step = "mesa alloc";
+			img.res = screen->resource_create(screen, &templ);
+			surf_res_put(&key, img.res);
+		}
+	}
+	if (img.res == NULL && !multi) {
+		if (format == 0) {
+			upload_format(fourcc, yuv ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s),
+			    &format, &type);
+		}
+		if (format != 0) {
+			return copy_surface(s, yuv ? plane : 0, target, format, type, w, h, pitch, why);
+		}
 	}
 	if (img.res == NULL) {
 		if (logged++ < 50) {
