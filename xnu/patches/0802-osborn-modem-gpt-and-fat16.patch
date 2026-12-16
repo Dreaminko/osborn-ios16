@@ -1,0 +1,154 @@
+From: port_ios osborn
+Subject: [PATCH 0802] osborn: resolve modem partition from GPT and accept generic FAT16 BPB
+
+On lavender the modem FAT16 partition sits at fixed LBA 786432 with BPB
+512/32/1/2/512/49. On osborn the "modem" GPT partition sits at LBA 735232
+(110 MiB), so hardcoded MODEM_LBA and the strict BPB equality check reject
+the device's native modem firmware before MBA/PIL can load.
+
+- bsd/dev/lavender_modem.c:
+  1. Resolve the "modem" partition LBA dynamically via gpt_lookup() at the
+     start of fat_open(), falling back to MODEM_LBA_DEFAULT (786432) only
+     if GPT lookup fails.
+  2. Replace the lavender-only BPB constants check with generic FAT16
+     validation (bps=512, spc power-of-two <=128, 1-2 FATs, aligned root
+     directory, FAT+root within FAT_DIR_MAX), raised to 384 KiB.
+  3. Read FAT and root directory in <=64-sector chunks to stay inside the
+     SDHCI DMA bounce buffer regardless of FAT size.
+---
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+index 8cfa916..79b4fee 100644
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -158,10 +158,12 @@ int lavender_modem_assign(uint32_t pa, uint32_t size, const uint32_t *src,
+ #define SCM_ARGINFO_7           0x1117u  /* SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) */
+ #define SCM_CHUNK               (2u << 20) /* secure_buffer.c BATCH_MAX_SIZE */
+ 
+-/* modem FAT16 (GPT: modem at LBA 786432; BPB: 512/32/1/2/512/49) */
+-#define MODEM_LBA               786432ull
++/* modem FAT16 (resolved dynamically from GPT "modem"; lavender fallback LBA 786432) */
++#define MODEM_LBA_DEFAULT       786432ull
++static uint64_t modem_lba = MODEM_LBA_DEFAULT;
++#define MODEM_LBA               modem_lba
+ #define SECTOR_SIZE             512u
+-#define FAT_DIR_MAX             (192u << 10)
++#define FAT_DIR_MAX             (384u << 10)
+ #define FAT_BOUNCE_SIZE         (1u << 20)
+ #define SCM_BUF_SIZE            0x1000u
+ #define FAT_MAX_CLUSTER         0xfff8u
+@@ -591,18 +593,27 @@ fat_name(const uint8_t *e, char *out, size_t outlen)
+ 	out[n] = '\0';
+ }
+ 
++static int gpt_lookup(const char *name, uint64_t *lba, uint64_t *sectors);
++
+ /*
+  * Read the BPB, FAT, root directory and IMAGE/ directory once. The partition
+- * is the phone's own modem image (FAT16, 512 B sectors, 16 KiB clusters);
++ * is the phone's own modem image (FAT16, 512 B sectors);
+  * anything else is refused, never written.
+  */
+ static int
+ fat_open(void)
+ {
+ 	uint8_t *fat, *root;
+-	uint32_t fat_bytes, root_bytes, cluster, n, off;
++	uint32_t fat_bytes, root_bytes, root_sects, cluster, n, off, sect_off;
++	uint64_t gpt_lba = 0, gpt_secs = 0;
+ 	int err;
+ 
++	if (gpt_lookup("modem", &gpt_lba, &gpt_secs) == 0 && gpt_lba != 0) {
++		modem_lba = gpt_lba;
++		printf("SWEET MODEM: GPT modem at LBA %llu (%llu sectors)\n",
++		    (unsigned long long)modem_lba, (unsigned long long)gpt_secs);
++	}
++
+ 	err = emmc_read(MODEM_LBA, 1, bounce);
+ 	if (err) {
+ 		printf("SWEET MODEM: modem sector 0 read failed %d\n", err);
+@@ -610,43 +621,63 @@ fat_open(void)
+ 	}
+ 	{
+ 		const uint8_t *b = bounce;
+-
+-		if (le16(b + 0x0b) != 512 || b[0x0d] != 32 ||
+-		    le16(b + 0x0e) != 1 || b[0x10] != 2 ||
+-		    le16(b + 0x11) != 512 || le16(b + 0x16) != 49) {
++		uint16_t bps = le16(b + 0x0b);
++		uint8_t spc = b[0x0d];
++		uint16_t rsvd = le16(b + 0x0e);
++		uint8_t nfats = b[0x10];
++		uint16_t root_ent = le16(b + 0x11);
++		uint16_t fat_sz = le16(b + 0x16);
++
++		if (bps != SECTOR_SIZE || spc == 0 || (spc & (spc - 1u)) != 0 ||
++		    spc > 128u || rsvd < 1u || nfats < 1u || nfats > 2u ||
++		    root_ent < 16u || ((uint32_t)root_ent * 32u) % SECTOR_SIZE != 0 ||
++		    fat_sz < 1u || fat_sz > 256u ||
++		    (uint32_t)fat_sz * SECTOR_SIZE + (uint32_t)root_ent * 32u >= FAT_DIR_MAX) {
+ 			printf("SWEET MODEM: unexpected modem BPB (%u/%u/%u/%u/"
+-			    "%u/%u)\n", le16(b + 0x0b), b[0x0d], le16(b + 0x0e),
+-			    b[0x10], le16(b + 0x11), le16(b + 0x16));
++			    "%u/%u)\n", bps, spc, rsvd, nfats, root_ent, fat_sz);
+ 			return EINVAL;
+ 		}
+-		fat_root_entries = le16(b + 0x11);
+-		fat_fat_size = le16(b + 0x16);
+-		fat_spc = b[0x0d];
+-		fat_root_start = le16(b + 0x0e) + b[0x10] * fat_fat_size;
++		printf("SWEET MODEM: modem BPB %u/%u/%u/%u/%u/%u\n",
++		    bps, spc, rsvd, nfats, root_ent, fat_sz);
++		fat_root_entries = root_ent;
++		fat_fat_size = fat_sz;
++		fat_spc = spc;
++		fat_root_start = rsvd + (uint32_t)nfats * fat_fat_size;
+ 	}
+ 	fat_cluster_bytes = fat_spc * SECTOR_SIZE;
+ 	fat_fat_off = le16((const uint8_t *)bounce + 0x0e) * SECTOR_SIZE;
+ 	fat_data_start = fat_root_start + (fat_root_entries * 32 + SECTOR_SIZE - 1) /
+ 	    SECTOR_SIZE;
+ 
+-	/* FAT: 49 sectors (25,088 bytes). */
++	/* FAT table (read in <=64-sector chunks to stay inside SDHCI bounce). */
+ 	fat_bytes = fat_fat_size * SECTOR_SIZE;
+ 	fat = (uint8_t *)fat_buf;
+-	err = emmc_read(MODEM_LBA + fat_fat_off / SECTOR_SIZE,
+-	    fat_fat_size, fat);
+-	if (err) {
+-		printf("SWEET MODEM: FAT read failed %d\n", err);
+-		return err;
++	for (sect_off = 0; sect_off < fat_fat_size; ) {
++		uint32_t chunk = MIN(fat_fat_size - sect_off, 64u);
++
++		err = emmc_read(MODEM_LBA + fat_fat_off / SECTOR_SIZE + sect_off,
++		    chunk, fat + (size_t)sect_off * SECTOR_SIZE);
++		if (err) {
++			printf("SWEET MODEM: FAT read failed %d\n", err);
++			return err;
++		}
++		sect_off += chunk;
+ 	}
+ 
+-	/* Root directory: 512 entries. */
++	/* Root directory. */
+ 	root_bytes = fat_root_entries * 32;
++	root_sects = root_bytes / SECTOR_SIZE;
+ 	root = fat + fat_bytes;
+-	err = emmc_read(MODEM_LBA + fat_root_start, root_bytes / SECTOR_SIZE,
+-	    root);
+-	if (err) {
+-		printf("SWEET MODEM: root directory read failed %d\n", err);
+-		return err;
++	for (sect_off = 0; sect_off < root_sects; ) {
++		uint32_t chunk = MIN(root_sects - sect_off, 64u);
++
++		err = emmc_read(MODEM_LBA + fat_root_start + sect_off,
++		    chunk, root + (size_t)sect_off * SECTOR_SIZE);
++		if (err) {
++			printf("SWEET MODEM: root directory read failed %d\n", err);
++			return err;
++		}
++		sect_off += chunk;
+ 	}
+ 
+ 	cluster = 0;
