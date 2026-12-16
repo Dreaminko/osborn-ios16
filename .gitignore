@@ -4,6 +4,7 @@ refs/
 work/
 local-dump/
 action/
+research/
 
 # Apple firmware and images
 *.ipsw
@@ -31,6 +32,8 @@ __pycache__/
 # Logs and dumps
 *.log
 *.txt
+!tools/sweetgl/ios-cross.txt
+!tools/sweetgl/ios-dispatch.txt
 sweetlog*.bin
 *.core
 *.panic
