@@ -1832,7 +1832,7 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		.base = pbase,
 	};
 	img.res = img.format != PIPE_FORMAT_NONE ? surf_res_get(&key) : NULL;
-	if (img.res == NULL && !multi && !is_attach && pitch % 64 != 0) {
+	if (img.res == NULL && !multi && pitch % 64 != 0) {
 		if (format == 0) {
 			upload_format(fourcc, yuv ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s),
 			    &format, &type);
@@ -1871,7 +1871,7 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
 		surf_res_put(&key, img.res);
 	}
-	if (img.res == NULL && is_attach && img.format != PIPE_FORMAT_NONE && !multi) {
+	if (img.res == NULL && is_attach && fourcc != 0 && img.format != PIPE_FORMAT_NONE && !multi) {
 		struct pipe_screen *screen = sweetgl_screen();
 		unsigned bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
 		if (screen != NULL &&
