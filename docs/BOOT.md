@@ -36,13 +36,14 @@ Then power off (or run `fastboot oem reboot-recovery`) and hold **Power + Volume
 | `emmcrw=1 rootrw=1` | Allow eMMC writes / read-write root |
 | `cpus=4` | Four Gold A73 cores (`0x100..0x103`); `cpus=1` is the safe fallback |
 | `sweetemmc_mode=2` | Enable 50 MHz 8-bit ADMA2 eMMC reads (`~38 MiB/s` on `osborn`) |
-| `lavgpu=0 sweetfb_mdp=0` | Software `AppleCLCD` / continuous splash composition (Phase 3 verified on `osborn`; Phase 5 enables Adreno 512 + MDP5) |
+| `lavgpu=30 lavgpudelay=3 lavgpuclk=160` | Enable Adreno 512 + `LavenderGPU` IOKit service (`lavgpu=0` disables GPU; Phase 5B verified with `osborn`-signed `a512_zap`) |
+| `lavinject=-` | Skip injecting missing `/usr/lib/sweetgl.dylib` until Phase 5C stages Mesa Freedreno `FD512` |
 | `sweetfb_native=1` | Use the native `1080×2160` panel canvas |
 | `sweetfb_noconsole=1` | Stop drawing the kernel console over the GUI |
 | `sweetfb_stayon=1` | Do not blank the panel during boot |
-| `sweetfb_hz=30` | Software composition refresh target (60 Hz MDP5 planned in Phase 5) |
-| `sweetouchi2c=0` | Disable QUP1 Novatek touch driver until Phase 4 QUP4 `synaptics_dsx@4b` support lands |
-| `sweetkeys=0` | Disable `lavender` button poller until Phase 4 remaps PON `resin` (Vol+) and TLMM GPIO 42 (Vol-) |
+| `sweetfb_hz=60` | 60 Hz SDM660 MDP5 hardware double-buffered scanout (Phase 5A verified; `sweetfb_mdp=0` forces software fallback) |
+| `sweetouchflip=0` | 1:1 `1080×2160` QUP4 `synaptics_dsx@4b` touch mapping (`sweetouchi2c=0` disables touch; Phase 4 verified) |
+| `sweetbattery=1` | Enable battery reporting (enabled by default for `osborn` in `shim/build.sh`; `sweetkeys=0` disables buttons) |
 | `sweetlog=0` / `sweetlog=1` | `1` enables the 4 MiB persistent console ring on `system` (`mmcblk0p43`); `0` disables it |
 | `sweetusb=N` | `0` off; `1` read-only probe; `2` CDC-NCM gadget + live UDP log; `3` powers USB GDSC/clocks first (verified on `osborn`) |
 | `sweetusbhold=1` | Stop in `IOFindBSDRoot` after USB probe (no root mount / no `userdata` writes; used in Phase 2) |
@@ -100,7 +101,7 @@ python3 tools/sweet-log.py sweetlog.bin boot.txt
 
 ## Recovery when iOS is stuck
 
-Since Phase 4 button mapping is still pending (`sweetkeys=0` in Phase 3):
+Physical buttons work in iOS with patch `0800` (unless booted with `sweetkeys=0`). If the device is unresponsive:
 
 1. Hold **Power** (or **Power + Volume Up** / **Power + Volume Down**) for 15–30 s for PMIC hardware reset.
 2. **Power + Volume Up** enters Fastboot; **Power + Volume Down** enters Recovery.

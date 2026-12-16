@@ -12,8 +12,8 @@ This repository targets the **Smartisan Nut Pro 2 (`osborn` / `OS105`)** bring-u
 | Phase 1: Bare-metal Shim & Display | **Done** | AVB 1.0 self-signed shim (`tools/sign_avb1.py`) booted from `recovery` on `osborn` (`0x9d400000`, 1080×2160); Silver `0x51AF8014` woke Gold `0x100` (`0x51AF8002`, `TGran16=1`), `SELF=0x80080000`, `DTB=0x83200000`, `RAMBASE=0x80000000`, `GICD=0x12`, `GICR=0x17B80000`, centered Apple logo |
 | Phase 2: XNU 8796 + USB CDC-NCM | **Done** | Booted XNU 8796 (`osborn-phase2-xnu-signed.img`) read-only with `[0xB0000000, 0x100000000)` (1.25 GiB), `sweetusbhold=1 sweetusb=3 cpus=4`; USB CDC-NCM (`192.168.7.2`, 1–2 ms ping) delivered UDP 5140 live logs (`phase2-usb.log`: `hold 20s .. rx 250 tx 39`) and stayed stable past `hold 180s` (`rx 484 tx 54`) |
 | Phase 3: eMMC ADMA2 + HFSX Root / SpringBoard | **Done** | Booted `osborn-phase3-sw-mode2-signed.img` (`sweetemmc_mode=2`, `lavgpu=0 sweetfb_mdp=0`) on `22208 MiB` HFSX `userdata` (CI Run `49598437042`); completed `DataMigration`, reached `1080×2160` `SpringBoard` lock screen (`t=1175..1200s`, `swap 10..17`), ADMA2 read `38238 KiB/s` |
-| Phase 4: Touch (`synaptics_dsx@4b` QUP4) & Buttons | Pending | Vol+ = PON `resin`, Vol- = TLMM GPIO 42; touch on BLSP1 QUP4 (`0x0c178000`, `0x4b`, GPIO 67/66, `1080×2160`) |
-| Phase 5: Adreno 512 GPU & MDP5 60 Hz | Pending | Local `a512_zap.*` and `a530_{pfp,pm4}.fw` extracted |
+| Phase 4: Touch (`synaptics_dsx@4b` QUP4) & Buttons | **Done** | Patch `0800` (CI Run `49617287782`): Power (`KPDPWR`), Vol+ (`RESIN`), Vol- (TLMM GPIO 42), Smart Key/Home (TLMM GPIO 44) working; `synaptics_dsx@4b` on QUP4 (TLMM GPIO 14/15) `err=0` with 1:1 `1080×2160` coordinates (`sweetouchflip=0`, `osborn-phase4-touch-keys-signed.img`) |
+| Phase 5: Adreno 512 GPU & MDP5 60 Hz | **In progress** | Phase 5A (MDP5 60 Hz double-buffered scanout, `osborn-phase5-mdp60-signed.img`) and Phase 5B (Adreno 512 HW + `osborn` `a512_zap` TZ auth `ret 0` + `TRUST 00000000` + `LavenderGPU` IOKit service, `osborn-phase5-gpu-mdp60-signed.img`) verified on-device; only userland `/usr/lib/sweetgl.dylib` remains for `backboardd` GLES acceleration |
 | Phase 6: WCN3990 Wi-Fi | Pending | Local `wlanmdsp.mbn`, `bdwlan.*`, and `Data.msc` extracted |
 
 ### `osborn` Subsystem Breakdown
@@ -25,11 +25,11 @@ This repository targets the **Smartisan Nut Pro 2 (`osborn` / `OS105`)** bring-u
 | GICv3 & timers | **Works** | `0x17a00000` / `0x17b00000` (`GICD=0x12`, `GICR=0x17B80000`), 19.2 MHz timer (`0x17920000`) |
 | eMMC (SDCC v5) | **Works** | Samsung `DH6DMB` 64 GB (`0x0c0c4000`, SPI 110); `sweetemmc_mode=2` ADMA2 sustained `38,238 KiB/s` read |
 | HFSX root | **Works** | `22208 MiB` iOS 16.7.16 (`20H392`) rootfs on `userdata` (`mmcblk0p49`, `46.93 GiB`), `rd=emmcroot0` |
-| Display / `SpringBoard` | **Works (SW)** | BOE TD4310 `1080×2160` portrait, stride `4320`, `0x9d400000`; `lavgpu=0 sweetfb_mdp=0`, reached lock screen (`SWEET FB: swap 10..17`) |
+| Display / `SpringBoard` | **Works (MDP5 60 Hz)** | BOE TD4310 `1080×2160` portrait, stride `4320`, `0x9d400000`; smooth 60 Hz hardware double-buffered scanout verified in Phase 5A (`osborn-phase5-mdp60-signed.img`) |
 | USB network (CDC-NCM) | **Works** | `192.168.7.2`, 1–2 ms ping, UDP 5140 live console (`phase2-usb.log` / `phase3-usb.log`); `sweet-ssh.py` static `ue0` persistence not yet applied |
-| Touch (`synaptics_dsx@4b`) | **Pending** | Booted with `sweetouchi2c=0` in Phase 3; Phase 4 adapts QUP4 (`0x0c178000`, `0x4b`, `1080×2160`) |
-| Physical buttons | **Pending** | Booted with `sweetkeys=0` in Phase 3; Phase 4 maps PON `resin` -> Vol+ and TLMM GPIO 42 -> Vol- |
-| Adreno 512 / MDP5 60 Hz | **Pending** | Phase 5 target (`a512_zap.*` extracted locally) |
+| Touch (`synaptics_dsx@4b`) | **Works** | Patch `0800` on QUP4 bit-bang (TLMM NORTH GPIO 14/15, `0x4b`, `err=0`), `1080×2160` 1:1 under `sweetouchflip=0` |
+| Physical buttons | **Works** | Patch `0800`: Power (`KPDPWR`), Vol+ (`RESIN`), Vol- (TLMM SOUTH GPIO 42), Smart Key/Home (TLMM SOUTH GPIO 44) verified |
+| Adreno 512 / MDP5 60 Hz | **MDP5 60 Hz & GPU HW work** | MDP5 60 Hz double-buffering (Phase 5A) and Adreno 512 HW (`init_image`/`auth_and_reset` `ret 0`, `TRUST 00000000`, `LavenderGPU` service ready; Phase 5B) verified; userland `/usr/lib/sweetgl.dylib` pending |
 | WCN3990 Wi-Fi | **Pending** | Phase 6 target (`wlanmdsp.mbn` & `bdwlan.*` extracted locally) |
 | Audio / BT / Camera | **Missing** | MAX98927L (`0x0c176000` `@3a`) + PM660L analog codec, WCN3990 BT, and camera not implemented |
 

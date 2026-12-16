@@ -2,7 +2,7 @@
 
 Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del userland de **iPhone X (D22AP) iOS 16.7.16 (`20H392`)** al **Smartisan Nut Pro 2** (`osborn` / `OS105`, Qualcomm SDM660 / Snapdragon 660), construido sobre la base SDM660 de `lavender-ios16`.
 
-> **Estado (Fase 3 de `osborn` completada):** Arranca desde un shim autofirmado con **AVB 1.0** en la partición `recovery`, entra en **XNU 8796** usando la ventana de RAM contigua `[0xB0000000, 0x100000000)` (1,25 GiB) y alcanza la **pantalla de bloqueo `SpringBoard` `1080×2160` de iOS 16.7.16** con **4 núcleos Cortex-A73 Gold**, **eMMC ADMA2** (`~38 MB/s`), **red USB CDC-NCM** (`192.168.7.2`, ping + log del kernel en vivo por UDP 5140) y composición por software en `AppleCLCD`. **Siguientes pasos:** Fase 4 (táctil `synaptics_dsx@4b` en QUP4 y botones físicos remapeados), Fase 5 (GPU Adreno 512 + MDP5 a 60 Hz) y Fase 6 (Wi-Fi WCN3990). Es un bring-up experimental, no un teléfono de uso diario. En este repositorio no se distribuyen binarios de Apple.
+> **Estado (Fase 5B de `osborn` completada):** Arranca desde un shim autofirmado con **AVB 1.0** en `recovery`, entra en **XNU 8796** usando la ventana de RAM contigua `[0xB0000000, 0x100000000)` (1,25 GiB) y alcanza el **lock screen, pantalla de inicio, Centro de control y Ajustes de iOS 16.7.16 (`1080×2160`)** con **4 núcleos Cortex-A73 Gold**, **scanout MDP5 a 60 Hz con doble búfer por hardware**, **GPU Adreno 512 y servicio `LavenderGPU`** (con firmware `a512_zap` firmado por Smartisan), **táctil `synaptics_dsx@4b` en QUP4**, **botones físicos remapeados**, **eMMC ADMA2** (`~38 MB/s`) y **red USB CDC-NCM** (`192.168.7.2`). **Siguientes pasos:** Fase 5C (`/usr/lib/sweetgl.dylib` para aceleración GLES en `backboardd`) y Fase 6 (Wi-Fi WCN3990). Es un bring-up experimental, no un teléfono de uso diario. En este repositorio no se distribuyen binarios de Apple.
 
 ---
 
@@ -15,9 +15,12 @@ Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del
 | CPU | **Funciona** | 4× Cortex-A73 Gold (`0x100..0x103`, páginas de 16 KiB, `TGran16=1`, `cpus=4`); los 4× Cortex-A53 Silver (`0x0..0x3`, `TGran16=0`) quedan aparcados vía PSCI |
 | GICv3 / timers | **Funciona** | GIC `0x17a00000` / `0x17b00000` (`GICD=0x12`, `GICR=0x17B80000`) y timer de 19,2 MHz (`0x17920000`) |
 | eMMC (SDCC v5) | **Funciona** | Samsung `DH6DMB` 64 GB eMMC 5.1 (`0x0c0c4000`, SPI 110); `sweetemmc_mode=2` ADMA2 a `38 238 KiB/s`, raíz HFSX en `userdata` (`rd=emmcroot0`, partición de `46,93 GiB`) |
-| Pantalla (ABL splash / SW) | **Funciona** | Panel vertical BOE TD4310 `1080×2160`, stride `4320`, `a8r8g8b8`, splash continuo en `0x9d400000` (`lavgpu=0 sweetfb_mdp=0` en Fase 3) |
-| UI de iOS 16.7.16 | **Funciona** | Completó `DataMigration` inicial y alcanzó el lock screen `1080×2160` de `SpringBoard` (`SWEET FB: swap 10..17`) |
-| Red USB | **Funciona** | DWC3 (`0x0a800000`) + QUSB2 PHY (`0x0c012000`), CDC-NCM (`192.168.7.2`, ping 1–2 ms) y log en vivo por UDP 5140 (`sweetusb=3`, estable más allá de 180 s en `sweetusbhold=1`) |
+| Pantalla / MDP5 60 Hz | **Funciona** | Panel vertical BOE TD4310 `1080×2160`, stride `4320`, `0x9d400000`; scanout MDP5 a 60 Hz con doble búfer por hardware verificado en Fase 5A (`sweetfb_hz=60`) |
+| GPU Adreno 512 (`LavenderGPU`) | **Hardware y servicio funcionan** | Fase 5B: firmware nativo `a512_zap.{mdt,b02}` de Smartisan autenticado por TZ (`ret 0 res 0`), `TRUST 00000000`, `64-bit+UCHE ready` y servicio IOKit `LavenderGPU` activo (`lavgpu=30`); falta `/usr/lib/sweetgl.dylib` (Fase 5C) |
+| UI de iOS 16.7.16 | **Funciona** | Lock screen, pantalla de inicio, Centro de control y Ajustes a `1080×2160` |
+| Touch (`synaptics_dsx@4b`) | **Funciona** | Parche `0800`: I2C bit-bang en QUP4 (TLMM NORTH GPIO 14/15, `0x4b`, `err=0`), multitouch 1:1 en `1080×2160` con `sweetouchflip=0` |
+| Botones físicos | **Funciona** | Parche `0800`: Power (`KPDPWR`), Vol+ (PM660 PON `RESIN`), Vol− (TLMM SOUTH GPIO 42) y Smart Key/Home (TLMM SOUTH GPIO 44) verificados |
+| Red USB | **Funciona** | DWC3 (`0x0a800000`) + QUSB2 PHY (`0x0c012000`), CDC-NCM (`192.168.7.2`, ping 1–2 ms) y log en vivo por UDP 5140 (`sweetusb=3`) |
 | Code signing de bring-up | **Funciona** | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1`, stubs integrados AMFI/AKS |
 
 ---
@@ -26,20 +29,19 @@ Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del
 
 | Área | Estado | Notas |
 | --- | --- | --- |
-| Touch (Fase 4) | **Pendiente** | Synaptics DSX (`synaptics,dsx-i2c`) en `0x4b` sobre BLSP1 **QUP4** (`0x0c178000`, SPI 98), IRQ GPIO 67, reset GPIO 66 (reset incell del panel GPIO 53), `1080×2160` (`x-flip`/`y-flip`). Actualmente con `sweetouchi2c=0` |
-| Botones físicos (Fase 4) | **Pendiente** | En `osborn`: Power = PM660 PON `kpdpwr`, **Vol+ = PM660 PON `resin`**, **Vol− = TLMM GPIO 42** (activo bajo), Smart Key = TLMM GPIO 44. Actualmente con `sweetkeys=0` |
-| GPU Adreno 512 y MDP5 60 Hz (Fase 5) | **Pendiente** | `a512_zap.*` y `a530_{pfp,pm4}.fw` extraídos localmente; falta habilitar `LavenderGPU` y el scanout MDP5 a 60 Hz en `osborn` |
-| Wi-Fi WCN3990 (Fase 6) | **Pendiente** | `wlanmdsp.mbn`, `bdwlan.*` y `Data.msc` extraídos localmente; pendiente tras las Fases 4–5 |
+| Userland GLES (`sweetgl.dylib`, Fase 5C) | **Pendiente** | Falta compilar/instalar `/usr/lib/sweetgl.dylib` (`ENOENT`) y quitar `lavinject=-` para aceleración GLES completa en `backboardd` |
+| Wi-Fi WCN3990 (Fase 6) | **Pendiente** | `wlanmdsp.mbn`, `bdwlan.*` y `Data.msc` extraídos localmente; pendiente tras la Fase 5 |
 | Audio / Bluetooth / Cámara | **Falta** | Usa `max98927@3a` en QUP2 (`0x0c176000`, reset GPIO 43) + codec analógico PM660L (`0xf000`); BT y cámara sin implementar |
 
 ---
 
 ## Hitos en `osborn`
 
-- **Fase 3 — eMMC ADMA2 + raíz HFSX y lock screen de `SpringBoard`.** Imagen HFSX `22208 MiB` de iOS 16.7.16 (`20H392`, CI Run `49598437042`) grabada en `userdata` (`mmcblk0p49`) y arrancada con `osborn-phase3-sw-mode2-signed.img` (`sweetemmc_mode=2`, `lavgpu=0`, `sweetfb_mdp=0`): completó `DataMigration`, sostuvo lecturas ADMA2 de `38 238 KiB/s` y dibujó el lock screen `1080×2160` de `SpringBoard` (`swap 10..17`).
-- **Fase 2 — XNU 8796 + USB CDC-NCM.** Arranque solo lectura (`osborn-phase2-xnu-signed.img`, `sweetusbhold=1 sweetusb=3 cpus=4`) con `[0xB0000000, 0x100000000)` (`1,25 GiB`), enumeración CDC-NCM (`192.168.7.2`, ping 1–2 ms) y log por UDP 5140 estable más allá de 180 s (`rx 484 tx 54`).
-- **Fase 1 — Shim bare-metal y pantalla.** Soporte `BOARD_OSBORN` (`1080×2160`, guarda `[0x80000000, ...)`, `resources/osborn_dtb.bin`, `tools/sign_avb1.py`): despertó el núcleo Gold `0x100` (`TGran16=1`), inicializó GICv3 (`0x17B80000`) y mostró el logo de Apple centrado en `0x9d400000`.
-- **Fase 0 — Captura de hardware.** Volcado de `/sys/firmware/fdt`, GPT, `dmesg`, blobs de firmware y respaldos de particiones en `local-dump/`, documentados en [`docs/HARDWARE-OSBORN.md`](docs/HARDWARE-OSBORN.md).
+- **Fase 5B — Hardware Adreno 512 y servicio `LavenderGPU`.** Se reemplazó `a512_zap` de Xiaomi por el nativo de Smartisan (`a512_zap.{mdt,b02}`) vía `LAVUPD01` reversible (`osborn-gpu-zap.upd`), superando todas las comprobaciones (`auth_and_reset: ret 0 res 0`, `TRUST 00000000`, `64-bit+UCHE ready`, `LavenderGPU: service started`).
+- **Fase 5A — Scanout MDP5 60 Hz.** Scanout por hardware a 60 Hz fluido sin tearing ni ghosting en Lock Screen, Home, Centro de control y Ajustes.
+- **Fase 4 — Botones físicos y táctil `synaptics_dsx@4b` en QUP4.** Parche `xnu/patches/0800-osborn-keys-and-synaptics-touch.patch` (CI Run `49617287782`) y `sweetbattery=1` en `shim/build.sh`; botones y multitouch 1:1 `1080×2160` (`err=0`, `sweetouchflip=0`) verificados en el dispositivo.
+- **Fase 3 — eMMC ADMA2 + raíz HFSX y lock screen de `SpringBoard`.** Imagen HFSX `22208 MiB` (CI Run `49598437042`) en `userdata`, lecturas ADMA2 a `38 238 KiB/s` y pantalla de bloqueo `1080×2160`.
+- **Fases 0–2 — Captura de hardware, shim AVB 1.0 y XNU + USB CDC-NCM.** Ventana `[0xB0000000, 0x100000000)` (`1,25 GiB`), CDC-NCM `192.168.7.2` y log UDP 5140 estable.
 
 ---
 
@@ -50,7 +52,7 @@ ABL UEFI de Smartisan (firma AVB 1.0 BootSignature)
   -> partición recovery: shim osborn firmado con AVB 1.0 (Power + Volumen ABAJO)
   -> XNU 8796 + osborn ADT (PHYS_BASE=0xB0000000, 1,25 GiB) + boot args
   -> raíz HFSX en userdata (mmcblk0p49, rd=emmcroot0)
-  -> launchd -> DataMigration -> backboardd -> SpringBoard (1080x2160)
+  -> launchd -> DataMigration -> backboardd -> SpringBoard (1080x2160, MDP5 60 Hz, touch y botones)
 ```
 
 1. **Kernel**: Compilado por [`.github/workflows/xnu.yml`](.github/workflows/xnu.yml) en `macos-15-intel`.
