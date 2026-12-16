@@ -8,6 +8,7 @@
 | `fix-datamigration.sh` | macOS/root: add `com.apple.DataMigration.plist` (`LastSystemVersion=20H392`) to the raw HFSX image and regenerate the sparse image |
 | `usbnet-windows.ps1` | Windows host side of the USB network: find the CDC-NCM adapter, set `192.168.7.1/24`, open UDP 5140, ping the phone, and print/save the live kernel log (elevated PowerShell) |
 | `build-shim.sh` | Build a shim from a base checkout + kernel (`BOARD=osborn` or `lavender`) |
+| `sweetgl/` | Mesa `26.3.0-rc2` Freedreno `FD512` + `sweet_drm` + EAGL shim built into `/usr/lib/sweetgl.dylib` by [`.github/workflows/sweetgl.yml`](../.github/workflows/sweetgl.yml) |
 
 ## AVB 1.0 signing (`osborn`)
 

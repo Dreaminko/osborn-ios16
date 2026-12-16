@@ -18,10 +18,11 @@ Phases 0–5B on `osborn` are complete: the device boots an AVB 1.0 self-signed 
 
 ## Next Milestones (Phases 5C–6+)
 
-### Phase 5C — Userland GLES (`sweetgl.dylib`) & Cleanup (P0)
+### Phase 5C — Userland GLES (`sweetgl.dylib`) & Cleanup (In progress, P0)
 
-1. Build & deploy Mesa Freedreno `FD512` `/usr/lib/sweetgl.dylib` (currently `ENOENT`) and drop `lavinject=-` for full `backboardd` GLES hardware rendering.
-2. Restore `local-dump/backup/system_16m_orig.bin` to `system+16MiB` after `LAVUPD01` testing if cleaning up update blobs.
+1. Mesa `26.3.0-rc2` Freedreno `FD512` + `sweet_drm` + EAGL shim ([`tools/sweetgl/`](../tools/sweetgl/), [`.github/workflows/sweetgl.yml`](../.github/workflows/sweetgl.yml), `e06d4c9`–`5b02b13`) is in-tree and built by CI Run `49717406022` (`sweetgl.dylib`, `19.2 MiB`).
+2. Complete on-device `backboardd` GLES verification on `osborn` using `osborn-sweetgl-stage-v3.bin` without `lavinject=-`.
+3. Restore `local-dump/backup/system_16m_orig.bin` to `system+16MiB` after `LAVUPD01` testing if cleaning up update blobs.
 
 ### Phase 6 — WCN3990 Wi-Fi & Persistent SSH (P1)
 

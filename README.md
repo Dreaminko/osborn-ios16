@@ -2,7 +2,7 @@
 
 A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iPhone X (D22AP) iOS 16.7.16 (`20H392`) userland** to the **Smartisan Nut Pro 2** (`osborn` / `OS105`, Qualcomm SDM660 / Snapdragon 660), built on top of the `lavender-ios16` SDM660 bring-up tree.
 
-> **Status (`osborn` Phase 5B complete):** Boots from an AVB 1.0 self-signed `recovery` shim into XNU 8796 (`[0xB0000000, 0x100000000)` 1.25 GiB contiguous RAM window) and reaches the **`1080×2160` iOS 16.7.16 `SpringBoard` lock screen, home screen, Control Center, and Settings** with **4× Cortex-A73 Gold CPUs**, **SDM660 MDP5 60 Hz hardware double-buffered scanout**, **Adreno 512 GPU hardware & `LavenderGPU` IOKit service** (using native Smartisan-signed `a512_zap` firmware), **QUP4 `synaptics_dsx@4b` touch**, **remapped physical buttons**, **SDCC v5 ADMA2 eMMC** (`~38 MB/s`), and **USB CDC-NCM networking** (`192.168.7.2`). **Next:** Phase 5C (optional Mesa Freedreno `FD512` `/usr/lib/sweetgl.dylib` for `backboardd` GLES acceleration) and Phase 6 (WCN3990 Wi-Fi). This is an active research bring-up, not a daily driver. No Apple binaries are distributed in this repository.
+> **Status (`osborn` Phase 5B complete; Phase 5C in progress):** Boots from an AVB 1.0 self-signed `recovery` shim into XNU 8796 (`[0xB0000000, 0x100000000)` 1.25 GiB contiguous RAM window) and reaches the **`1080×2160` iOS 16.7.16 `SpringBoard` lock screen, home screen, Control Center, and Settings** with **4× Cortex-A73 Gold CPUs**, **SDM660 MDP5 60 Hz hardware double-buffered scanout**, **Adreno 512 GPU hardware & `LavenderGPU` IOKit service** (using native Smartisan-signed `a512_zap` firmware), **QUP4 `synaptics_dsx@4b` touch**, **remapped physical buttons**, **SDCC v5 ADMA2 eMMC** (`~38 MB/s`), and **USB CDC-NCM networking** (`192.168.7.2`). Mesa Freedreno `FD512` `sweetgl.dylib` ([`tools/sweetgl/`](tools/sweetgl/), [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml)) is now in-tree and built by CI (Run `49717406022`) for Phase 5C `backboardd` GLES bring-up; Phase 6 (WCN3990 Wi-Fi) follows. This is an active research bring-up, not a daily driver. No Apple binaries are distributed in this repository.
 
 ---
 
@@ -16,7 +16,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 | GICv3 / timers | **Works** | GIC `0x17a00000` / `0x17b00000` (`GICD=0x12`, `GICR=0x17B80000`), 19.2 MHz architected timer (`0x17920000`) |
 | eMMC (SDCC v5) | **Works** | Samsung `DH6DMB` 64 GB eMMC 5.1 (`0x0c0c4000`, SPI 110); `sweetemmc_mode=2` ADMA2 sustained `38,238 KiB/s` reads, HFSX root on `userdata` (`rd=emmcroot0`, `46.93 GiB` partition) |
 | Display / MDP5 60 Hz | **Works** | BOE TD4310 `1080×2160` portrait panel, stride `4320`, `0x9d400000`; smooth SDM660 MDP5 60 Hz hardware double-buffered scanout verified in Phase 5A (`sweetfb_hz=60`) |
-| Adreno 512 GPU (`LavenderGPU`) | **Hardware & Service Work** | Phase 5B: native Smartisan-signed `a512_zap.{mdt,b02}` TZ auth (`ret 0 res 0`), GX GDSC ON, 160 MHz PLL, SMMU CB4 `64-bit+UCHE ready`, `TRUST 00000000`, `LavenderGPU` IOKit service active (`lavgpu=30`); userland `/usr/lib/sweetgl.dylib` pending (Phase 5C) |
+| Adreno 512 GPU (`LavenderGPU`) | **Hardware & Service Work (`sweetgl` built)** | Phase 5B: native Smartisan-signed `a512_zap.{mdt,b02}` TZ auth (`ret 0 res 0`), GX GDSC ON, 160 MHz PLL, SMMU CB4 `64-bit+UCHE ready`, `TRUST 00000000`, `LavenderGPU` IOKit service active (`lavgpu=30`); Mesa Freedreno `FD512` `sweetgl.dylib` ([`tools/sweetgl/`](tools/sweetgl/), CI Run `49717406022`) built & staged for Phase 5C on-device testing |
 | iOS 16.7.16 UI | **Works** | Completed `DataMigration` and renders `1080×2160` Lock Screen, Home Screen, Control Center, and Settings smoothly |
 | Touch (`synaptics_dsx@4b`) | **Works** | Patch `0800`: QUP4 bit-bang I2C (TLMM NORTH GPIO 14/15, `0x4b`, `err=0`), `1080×2160` 1:1 multi-touch under `sweetouchflip=0` (126–320 ms frame latency queued for speedup if needed) |
 | Physical buttons | **Works** | Patch `0800`: Power (`KPDPWR`), Vol+ (PM660 PON `RESIN`), Vol- (TLMM SOUTH GPIO 42), Smart Key/Home (TLMM SOUTH GPIO 44) verified on-device |
@@ -29,7 +29,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Userland GLES (`sweetgl.dylib`, Phase 5C) | **Pending** | `/usr/lib/sweetgl.dylib` not yet built/deployed (`ENOENT` on `osborn`); drop `lavinject=-` once staged for full `backboardd` hardware acceleration |
+| Userland GLES (`sweetgl.dylib`, Phase 5C) | **In progress** | [`tools/sweetgl/`](tools/sweetgl/) + [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml) added (`e06d4c9`–`5b02b13`); Mesa `26.3.0-rc2` Freedreno `FD512` `sweetgl.dylib` built by CI Run `49717406022` and staged (`osborn-sweetgl-stage-v3.bin`), on-device `backboardd` GLES verification in progress |
 | Wi-Fi (WCN3990, Phase 6) | **Pending** | `wlanmdsp.mbn`, `bdwlan.*`, and `Data.msc` captured locally from `modem`; WCN3990 + SDM660 MSS PIL bring-up pending after Phase 5 |
 | Audio | **Missing** | Uses `max98927@3a` on QUP2 (`0x0c176000`, reset GPIO 43) + PM660L analog codec (`0xf000`) |
 | Bluetooth / Camera | **Missing** | WCN3990 BT UART and camera stack not brought up |
@@ -39,6 +39,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 
 ## `osborn` Bring-up Milestones
 
+- **Phase 5C (In progress) — Mesa Freedreno `FD512` `sweetgl.dylib`.** Added [`tools/sweetgl/`](tools/sweetgl/) and [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml) (`e06d4c9`–`5b02b13`: Mesa `26.3.0-rc2` + `sweet_drm` + EAGL shim with `copy_surface` / CPU-backed `fmt=0` `attachImage` bitmap fallbacks). CI Run `49717406022` built `sweetgl.dylib` (`19.2 MiB`), staged locally for on-device GLES testing.
 - **Phase 5B — Adreno 512 Hardware & `LavenderGPU` Service.** Replaced Xiaomi-signed `a512_zap` with `osborn`'s native Smartisan-signed `a512_zap.{mdt,b02}` via reversible `LAVUPD01` (`osborn-gpu-zap.upd`). Passed all GPU hardware gates (`init_image/mem_setup/auth_and_reset: ret 0 res 0`, `TRUST 00000000`, `64-bit+UCHE ready`, `LavenderGPU: service started`).
 - **Phase 5A — MDP5 60 Hz Double-Buffered Scanout.** Verified smooth 60 Hz hardware double-buffered scanout (`sweetfb_hz=60`, `lavgpu=0`) across Lock Screen, Home Screen, Control Center, and Settings with no tearing or ghosting.
 - **Phase 4 — Physical Buttons & QUP4 `synaptics_dsx@4b` Touch.** Added `xnu/patches/0800-osborn-keys-and-synaptics-touch.patch` (CI Run `49617287782`) and enabled `sweetbattery=1` for `osborn` in `shim/build.sh`. Verified Power (`KPDPWR`), Vol+ (`RESIN`), Vol- (TLMM GPIO 42), Smart Key/Home (TLMM GPIO 44), and `1080×2160` 1:1 multi-touch (`err=0`, `sweetouchflip=0`).
@@ -130,9 +131,12 @@ resources/
 drivers/                    synced source mirrors of XNU drivers
 tools/
   sign_avb1.py              AVB 1.0 BootSignature signer/verifier for osborn ABL
+  sweetgl/                  Mesa Freedreno FD512 + EAGL/libdrm shim -> sweetgl.dylib
   mkadt.py, check_payload.py, ...
 tests/                      patch validation and host tests
-.github/workflows/xnu.yml   kernel, rootfs, and payload CI
+.github/workflows/
+  xnu.yml                   kernel, rootfs, and payload CI
+  sweetgl.yml               Mesa Freedreno FD512 sweetgl.dylib CI
 ```
 
 ---
@@ -145,6 +149,6 @@ This is a non-commercial research project. XNU is open source under the Apple Pu
 
 ## Contributing / Next Targets
 
-- **Phase 5C:** Build and stage Mesa Freedreno `FD512` `/usr/lib/sweetgl.dylib` on `osborn` and drop `lavinject=-` for full `backboardd` GLES hardware rendering.
+- **Phase 5C:** Complete on-device verification of Mesa Freedreno `FD512` `/usr/lib/sweetgl.dylib` (CI Run `49717406022`) on `osborn` without `lavinject=-` for full `backboardd` GLES hardware rendering.
 - **Phase 6:** Bring up WCN3990 Wi-Fi (`wlanmdsp.mbn` + `bdwlan.*`) and `sweet-ssh.py` static `ue0` persistence for SSH over USB.
 - **Touch speedup (optional):** Reduce QUP4 bit-bang I2C `sda_release` timeout latency (`126–320 ms` frame time) or transition to hardware QUP4 I2C.

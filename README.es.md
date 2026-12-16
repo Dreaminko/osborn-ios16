@@ -2,7 +2,7 @@
 
 Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del userland de **iPhone X (D22AP) iOS 16.7.16 (`20H392`)** al **Smartisan Nut Pro 2** (`osborn` / `OS105`, Qualcomm SDM660 / Snapdragon 660), construido sobre la base SDM660 de `lavender-ios16`.
 
-> **Estado (Fase 5B de `osborn` completada):** Arranca desde un shim autofirmado con **AVB 1.0** en `recovery`, entra en **XNU 8796** usando la ventana de RAM contigua `[0xB0000000, 0x100000000)` (1,25 GiB) y alcanza el **lock screen, pantalla de inicio, Centro de control y Ajustes de iOS 16.7.16 (`1080×2160`)** con **4 núcleos Cortex-A73 Gold**, **scanout MDP5 a 60 Hz con doble búfer por hardware**, **GPU Adreno 512 y servicio `LavenderGPU`** (con firmware `a512_zap` firmado por Smartisan), **táctil `synaptics_dsx@4b` en QUP4**, **botones físicos remapeados**, **eMMC ADMA2** (`~38 MB/s`) y **red USB CDC-NCM** (`192.168.7.2`). **Siguientes pasos:** Fase 5C (`/usr/lib/sweetgl.dylib` para aceleración GLES en `backboardd`) y Fase 6 (Wi-Fi WCN3990). Es un bring-up experimental, no un teléfono de uso diario. En este repositorio no se distribuyen binarios de Apple.
+> **Estado (Fase 5B de `osborn` completada; Fase 5C en curso):** Arranca desde un shim autofirmado con **AVB 1.0** en `recovery`, entra en **XNU 8796** usando la ventana de RAM contigua `[0xB0000000, 0x100000000)` (1,25 GiB) y alcanza el **lock screen, pantalla de inicio, Centro de control y Ajustes de iOS 16.7.16 (`1080×2160`)** con **4 núcleos Cortex-A73 Gold**, **scanout MDP5 a 60 Hz con doble búfer por hardware**, **GPU Adreno 512 y servicio `LavenderGPU`** (con firmware `a512_zap` firmado por Smartisan), **táctil `synaptics_dsx@4b` en QUP4**, **botones físicos remapeados**, **eMMC ADMA2** (`~38 MB/s`) y **red USB CDC-NCM** (`192.168.7.2`). Mesa Freedreno `FD512` `sweetgl.dylib` ([`tools/sweetgl/`](tools/sweetgl/), [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml)) ya está integrado y compilado en CI (Run `49717406022`) para la Fase 5C en el dispositivo; después sigue la Fase 6 (Wi-Fi WCN3990). Es un bring-up experimental, no un teléfono de uso diario. En este repositorio no se distribuyen binarios de Apple.
 
 ---
 
@@ -29,7 +29,7 @@ Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del
 
 | Área | Estado | Notas |
 | --- | --- | --- |
-| Userland GLES (`sweetgl.dylib`, Fase 5C) | **Pendiente** | Falta compilar/instalar `/usr/lib/sweetgl.dylib` (`ENOENT`) y quitar `lavinject=-` para aceleración GLES completa en `backboardd` |
+| Userland GLES (`sweetgl.dylib`, Fase 5C) | **En curso** | [`tools/sweetgl/`](tools/sweetgl/) + [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml) integrados (`e06d4c9`–`5b02b13`); `sweetgl.dylib` (Mesa `26.3.0-rc2` Freedreno `FD512`) compilado por CI Run `49717406022` y empaquetado localmente (`osborn-sweetgl-stage-v3.bin`), pendiente de verificación GLES en `backboardd` sin `lavinject=-` |
 | Wi-Fi WCN3990 (Fase 6) | **Pendiente** | `wlanmdsp.mbn`, `bdwlan.*` y `Data.msc` extraídos localmente; pendiente tras la Fase 5 |
 | Audio / Bluetooth / Cámara | **Falta** | Usa `max98927@3a` en QUP2 (`0x0c176000`, reset GPIO 43) + codec analógico PM660L (`0xf000`); BT y cámara sin implementar |
 
@@ -37,6 +37,7 @@ Port de investigación, no comercial, de **XNU 8796** (Darwin 22 / iOS 16) y del
 
 ## Hitos en `osborn`
 
+- **Fase 5C (En curso) — `sweetgl.dylib` (Mesa Freedreno `FD512`).** Añadidos [`tools/sweetgl/`](tools/sweetgl/) y [`.github/workflows/sweetgl.yml`](.github/workflows/sweetgl.yml) (`e06d4c9`–`5b02b13`); compilado en CI Run `49717406022` y preparado localmente para pruebas GLES en el dispositivo.
 - **Fase 5B — Hardware Adreno 512 y servicio `LavenderGPU`.** Se reemplazó `a512_zap` de Xiaomi por el nativo de Smartisan (`a512_zap.{mdt,b02}`) vía `LAVUPD01` reversible (`osborn-gpu-zap.upd`), superando todas las comprobaciones (`auth_and_reset: ret 0 res 0`, `TRUST 00000000`, `64-bit+UCHE ready`, `LavenderGPU: service started`).
 - **Fase 5A — Scanout MDP5 60 Hz.** Scanout por hardware a 60 Hz fluido sin tearing ni ghosting en Lock Screen, Home, Centro de control y Ajustes.
 - **Fase 4 — Botones físicos y táctil `synaptics_dsx@4b` en QUP4.** Parche `xnu/patches/0800-osborn-keys-and-synaptics-touch.patch` (CI Run `49617287782`) y `sweetbattery=1` en `shim/build.sh`; botones y multitouch 1:1 `1080×2160` (`err=0`, `sweetouchflip=0`) verificados en el dispositivo.
