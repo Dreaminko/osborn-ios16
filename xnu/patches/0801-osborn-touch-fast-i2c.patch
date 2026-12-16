@@ -1,0 +1,178 @@
+From: port_ios osborn
+Subject: [PATCH 0801] osborn: fix bit-bang I2C sda_release timeouts and fast DSX touch polling
+
+Live Phase 5C logs showed OSBORN TOUCH frames taking 129-305 ms (5-6 Hz)
+due to three sda_release() calls waiting 2000 us for SDA high while the
+slave owned SDA (ACK=0 in i2c_write, MSB=0 data bytes in i2c_read).
+
+- bsd/dev/santoni_touch.c:
+  1. Replace the three slave-owned sda_release() calls in i2c_write() and
+     i2c_read() with plain pin_in(&touch_sda), keeping scl_release() for
+     clock stretching and sda_release() for master-owned rise checks.
+  2. Cache the current DSX register page in osborn_dsx_read_fast() so
+     polling skips redundant 0xFF <page> writes while remaining on page 0.
+  3. Size F12 reads dynamically by active top_slot (16..40 bytes), wake
+     immediately on active-low touch_irq (GPIO 67) every 4 ms with a 12 ms
+     fallback poll, and poll every 4 ms while contacts are down.
+---
+diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
+index 1521c7b..f4ab0d3 100644
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -310,7 +310,7 @@ i2c_write(uint8_t byte)
+ 		scl_low();
+ 		bb_delay();
+ 	}
+-	sda_release();
++	pin_in(&touch_sda);
+ 	bb_delay();
+ 	scl_release();
+ 	bb_delay();
+@@ -326,7 +326,7 @@ i2c_read(int ack)
+ 	uint8_t value = 0;
+ 	int bit;
+ 
+-	sda_release();
++	pin_in(&touch_sda);
+ 	bb_delay();
+ 	for (bit = 0; bit < 8; bit++) {
+ 		scl_release();
+@@ -343,7 +343,7 @@ i2c_read(int ack)
+ 	bb_delay();
+ 	scl_low();
+ 	bb_delay();
+-	sda_release();
++	pin_in(&touch_sda);
+ 	return value;
+ }
+ 
+@@ -1401,10 +1401,21 @@ struct osborn_dsx {
+ 	uint32_t flip_mask;
+ 	int found_f01;
+ 	int found_f12;
++	int cur_page;
+ };
+ 
+ static struct osborn_dsx osborn_dsx_state;
+ 
++static int
++osborn_dsx_read_fast(struct osborn_dsx *d, uint16_t reg, uint8_t *buf, int len)
++{
++	int page = (int)((reg >> 8) & 0xffu);
++	int err = dsx_read_ex(d->addr, reg, buf, len, d->cur_page != page, 1);
++
++	d->cur_page = (err == 0) ? page : -1;
++	return err;
++}
++
+ static unsigned
+ osborn_popcount8(uint8_t v)
+ {
+@@ -1432,6 +1443,7 @@ osborn_dsx_identify(uint8_t addr, struct osborn_dsx *d)
+ 	d->flip_mask = 3;
+ 	d->found_f01 = 0;
+ 	d->found_f12 = 0;
++	d->cur_page = -1;
+ 
+ 	for (page = 0; page < 4u; page++) {
+ 		uint16_t p;
+@@ -1539,14 +1551,20 @@ osborn_dsx_thread(void *arg, wait_result_t wr)
+ 	uint64_t st_start = 0, st_sum = 0, st_max = 0;
+ 	unsigned st_frames = 0, st_err = 0, st_events = 0, st_quiet = 0;
+ 	unsigned contacts = 0, event_logs = 0;
+-	uint32_t idle_ms = 20, us = 0, flip = 3;
++	unsigned top_slot = 0, irq_hits = 0, idle_skip = 0;
++	uint32_t idle_ms = 12, us = 0, flip = 3;
++	uint32_t idle_ticks;
+ 	uint32_t panel_w, panel_h;
+ 
+ 	(void)arg;
+ 	(void)wr;
+ 	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
+ 	if (idle_ms < 2u || idle_ms > 200u) {
+-		idle_ms = 20u;
++		idle_ms = 12u;
++	}
++	idle_ticks = (idle_ms + 3u) / 4u;
++	if (idle_ticks < 1u) {
++		idle_ticks = 1u;
+ 	}
+ 	if (PE_parse_boot_argn("sweetouchus", &us, sizeof(us)) && us >= 1u && us <= 100u) {
+ 		touch_half_bit_us = us;
+@@ -1565,6 +1583,7 @@ osborn_dsx_thread(void *arg, wait_result_t wr)
+ 		last_x[i] = 0;
+ 		last_y[i] = 0;
+ 	}
++	osborn_dsx_state.cur_page = -1;
+ 	touch_spin_us(1);
+ 	st_start = mach_absolute_time();
+ 	printf("OSBORN TOUCH: DSX thread 0x%02x panel=%ux%u max=%ux%u flip=%u half_bit=%uus idle=%ums\n",
+@@ -1573,16 +1592,31 @@ osborn_dsx_thread(void *arg, wait_result_t wr)
+ 	    osborn_dsx_state.flip_mask, touch_half_bit_us, idle_ms);
+ 
+ 	for (;;) {
+-		int len = (contacts > 0u) ? (int)(OSBORN_DSX_MAX_FINGERS * 8u) : 16;
++		if (contacts == 0u && touch_irq_ready) {
++			if (pin_read(&touch_irq) == 0) {
++				irq_hits++;
++			} else if (++idle_skip < idle_ticks) {
++				delay(4000);
++				continue;
++			}
++		}
++		idle_skip = 0u;
++		int len = (int)((top_slot + 1u) * 8u);
++		if (len < 16) {
++			len = 16;
++		}
++		if (len > (int)(OSBORN_DSX_MAX_FINGERS * 8u)) {
++			len = (int)(OSBORN_DSX_MAX_FINGERS * 8u);
++		}
+ 		uint64_t f0 = mach_absolute_time();
+-		int err = dsx_read(osborn_dsx_state.addr,
++		int err = osborn_dsx_read_fast(&osborn_dsx_state,
+ 		    (uint16_t)(osborn_dsx_state.f12_data + osborn_dsx_state.f12_data1_off),
+ 		    buf, len);
+ 		uint64_t fdt = mach_absolute_time() - f0;
+ 
+ 		if (touch_irq_ready && pin_read(&touch_irq) == 0) {
+ 			uint8_t irq_sts = 0;
+-			(void)dsx_read(osborn_dsx_state.addr,
++			(void)osborn_dsx_read_fast(&osborn_dsx_state,
+ 			    (uint16_t)(osborn_dsx_state.f01_data + 1u), &irq_sts, 1);
+ 		}
+ 		st_frames++;
+@@ -1648,25 +1682,30 @@ osborn_dsx_thread(void *arg, wait_result_t wr)
+ 				}
+ 			}
+ 			contacts = 0;
++			top_slot = 0;
+ 			for (unsigned s = 0; s < OSBORN_DSX_MAX_FINGERS; s++) {
+ 				if (active[s]) {
+ 					contacts++;
++					top_slot = s + 1u;
+ 				}
+ 			}
+ 		}
+ 		if (mach_absolute_time() - st_start >= touch_abs_per_us * 10000000ull) {
+ 			if (st_events || st_err || st_quiet < 6u) {
+-				printf("OSBORN TOUCH: 10s frames %u err %u avg %llu us max %llu us events %u contacts %u\n",
++				printf("OSBORN TOUCH: 10s frames %u err %u avg %llu us max %llu us events %u contacts %u irq %u rise %u us\n",
+ 				    st_frames, st_err,
+ 				    st_frames ? touch_abs_to_us(st_sum / st_frames) : 0ull,
+-				    touch_abs_to_us(st_max), st_events, contacts);
++				    touch_abs_to_us(st_max), st_events, contacts, irq_hits,
++				    touch_rise_n ? touch_rise_us / touch_rise_n : 0u);
+ 			}
+ 			st_quiet = st_events ? 0u : st_quiet + 1u;
+ 			st_frames = st_err = st_events = 0;
+ 			st_sum = st_max = 0;
++			irq_hits = 0;
++			touch_rise_us = touch_rise_n = 0;
+ 			st_start = mach_absolute_time();
+ 		}
+-		delay(contacts ? 8000 : (int)(idle_ms * 1000u));
++		delay(contacts ? 4000 : (touch_irq_ready ? 4000 : (int)(idle_ms * 1000u)));
+ 	}
+ }
+ 
